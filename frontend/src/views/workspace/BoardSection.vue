@@ -62,6 +62,7 @@ const STATUS = {
   todo: 'впереди',
   skipped: 'пропущено',
   rejected: 'на доработке',
+  partial: 'не во всех группах',
   approved: 'создаётся',
   error: 'ошибка',
 }

@@ -154,6 +154,10 @@ class BoardBriefFillBody(BaseModel):
     site: str = ""
 
 
+class BoardSkipBody(BaseModel):
+    stage: str
+
+
 class BoardRegenBody(BaseModel):
     # title | text | keyword | negative | callout | sitelink; text — заменить одну строку, пусто — список.
     kind: str
@@ -442,6 +446,12 @@ def chat_board_decide(chat_id: int, body: BoardDecideBody, user_id: int = Depend
         ai_agent.decide_build, user_id, chat_id, approve=body.approve, rows=body.rows, comment=body.comment,
         only=body.only,
     )
+
+
+@router.post("/ai/chats/{chat_id}/board/skip")
+def chat_board_skip(chat_id: int, body: BoardSkipBody, user_id: int = Depends(require_web_user)) -> dict:
+    """«Пропустить» необязательный шаг, который ИИ ещё не подготовил; ответ — чат целиком."""
+    return _call(ai_agent.skip_stage, user_id, chat_id, body.stage)
 
 
 @router.post("/ai/chats/{chat_id}/board/write")

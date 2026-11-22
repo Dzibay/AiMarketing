@@ -41,16 +41,45 @@
           ИИ записал словами: «{{ brief.region_text }}» — выберите регионы из справочника.
         </small>
       </div>
-      <div v-field class="field">
+      <div v-field class="field" :class="{ 'is-missing': lacks('бюджет в неделю') }">
         <label>Бюджет в неделю, ₽</label>
         <input v-model.number="form.weekly_budget_rub" type="number" min="0" step="100" :disabled="disabled" placeholder="Например, 10 000" />
       </div>
       <div v-field class="field">
         <label>Цель — конверсия</label>
-        <select v-model="form.goal_id" :disabled="disabled || !brief.goals.length">
+        <select v-model="goalChoice" :disabled="disabled || !brief.goals.length">
           <option :value="null">{{ brief.goals.length ? 'Без цели — оптимизировать клики' : 'Целей Метрики нет' }}</option>
           <option v-for="g in brief.goals" :key="g.goal_id" :value="g.goal_id">{{ g.name }}</option>
+          <option v-if="brief.goals.length > 1" value="multi">Несколько целей — оплата за конверсии</option>
         </select>
+      </div>
+      <div
+        v-if="form.multi_goals"
+        class="field field--wide board-brief__goals"
+        :class="{ 'is-missing': lacks('2 цели с ценностью от 0,3 ₽') }"
+      >
+        <label>Ключевые цели и их ценность — сколько стоит одна конверсия, ₽</label>
+        <div v-for="(g, i) in form.priority_goals" :key="i" class="board-brief__goal">
+          <select v-model="g.goal_id" :disabled="disabled">
+            <option :value="null" disabled>Выберите цель</option>
+            <option
+              v-for="opt in brief.goals"
+              :key="opt.goal_id"
+              :value="opt.goal_id"
+              :disabled="opt.goal_id !== g.goal_id && form.priority_goals.some((x) => x.goal_id === opt.goal_id)"
+            >{{ opt.name }}</option>
+          </select>
+          <input v-model.number="g.value_rub" type="number" min="0.3" step="10" :disabled="disabled" placeholder="₽ за конверсию" />
+          <button class="btn btn--ghost" type="button" :disabled="disabled" aria-label="Убрать цель" @click="form.priority_goals.splice(i, 1)">×</button>
+        </div>
+        <button
+          v-if="form.priority_goals.length < brief.goals.length"
+          class="btn btn--ghost"
+          type="button"
+          :disabled="disabled"
+          @click="form.priority_goals.push({ goal_id: null, value_rub: null })"
+        >+ Добавить цель</button>
+        <small class="field-hint">Директ оптимизирует показы под все цели сразу и списывает за конверсии по их ценности — нужно от двух целей и бюджет в неделю.</small>
       </div>
     </div>
 
@@ -98,7 +127,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import RegionPicker from '../../components/RegionPicker.vue'
 
 const props = defineProps({
-  // build.brief: { action_id, form, missing, region_text, regions, accounts, goals, link_template, extra }
+  // build.brief: { action_id, form (с multi_goals и priority_goals [{goal_id, value_rub}]), missing, region_text, regions, accounts, goals, link_template, extra }
   brief: { type: Object, required: true },
   intro: { type: String, default: '' },
   site: { type: String, default: '' },
@@ -142,6 +171,8 @@ function reset(brief) {
     region_ids: [...(f.region_ids || [])],
     weekly_budget_rub: f.weekly_budget_rub ?? null,
     goal_id: f.goal_id ?? null,
+    multi_goals: !!f.multi_goals,
+    priority_goals: (f.priority_goals || []).map((g) => ({ goal_id: g.goal_id ?? null, value_rub: g.value_rub ?? null })),
     other: f.other || '',
     ...Object.fromEntries(COUNTS.map((c) => [c.key, f[c.key] ?? null])),
   })
@@ -164,10 +195,36 @@ const missing = computed(() => {
   if (!form.name) out.push('название кампании')
   if (!form.region_ids.some((id) => id > 0)) out.push('регион')
   if (!form.href && !props.brief.link_template) out.push('посадочная ссылка')
+  if (form.multi_goals) {
+    if (!form.weekly_budget_rub) out.push('бюджет в неделю')
+    if (readyGoals.value.length < 2) out.push('2 цели с ценностью от 0,3 ₽')
+  }
   return out
 })
 
 const lacks = (what) => missing.value.includes(what)
+
+// Цель — одна из целей Метрики или «Несколько целей»: тогда строки целей с ценностью.
+const goalChoice = computed({
+  get: () => (form.multi_goals ? 'multi' : form.goal_id),
+  set: (value) => {
+    form.multi_goals = value === 'multi'
+    form.goal_id = value === 'multi' ? null : value
+    if (form.multi_goals) {
+      while (form.priority_goals.length < 2) form.priority_goals.push({ goal_id: null, value_rub: null })
+    }
+  },
+})
+
+// Те же правила, что у сервера (_brief_goal_rows): цель выбрана, ценность от 0,3 ₽, без повторов.
+const readyGoals = computed(() => {
+  const seen = new Set()
+  return form.priority_goals.filter((g) => {
+    if (!g.goal_id || !(Number(g.value_rub) >= 0.3) || seen.has(g.goal_id)) return false
+    seen.add(g.goal_id)
+    return true
+  })
+})
 
 async function save() {
   if (saving.value) return false

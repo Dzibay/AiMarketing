@@ -636,7 +636,7 @@ def test_campaign_build_extras_and_checks():
     assert [(c["text"], c["n"]) for c in build["callouts"]] == [("Гарантия 5 лет", 4), ("Монтаж за день", 4)]
     assert [(e["text"], e["value"]) for e in build["extras"]] == [("Посадочная", "https://okna.ru/pvh")]
     checks = {c["key"]: (c["state"], c["note"]) for c in build["checks"]}
-    assert checks["stages"] == ("bad", "не пройдены: Анализ, Настройки")
+    assert checks["stages"] == ("bad", "не пройдены: Анализ, Объявления, Настройки")  # у «Окна» нет текста
     assert checks["ads"] == ("bad", "нужны заголовок и текст: «Окна»")
     assert checks["link"] == ("ok", "https://okna.ru/pvh")
     assert checks["negatives"][0] == "warn"
@@ -654,6 +654,7 @@ def test_campaign_build_checks_ready():
     assert checks == {
         "stages": "ok", "keywords": "ok", "ads": "ok", "unique": "ok", "rules": "ok", "overlap": "ok", "link": "ok",
         "negatives": "warn", "extras": "warn", "settings": "warn",
+        "images": "warn",  # «Картинки» не пропущены маркетологом — напоминание, что их нет
     }
     assert build["ready"] is True
     # Одинаковые объявления у групп — Директ так не пропустит.

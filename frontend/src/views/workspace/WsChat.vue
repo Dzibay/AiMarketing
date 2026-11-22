@@ -198,6 +198,7 @@
       @draft="(approve) => decide({ id: build.draft.action_id }, approve)"
       @ask="(text) => send(text)"
       @write="respond(() => aiApi.boardWrite(chatId))"
+      @skip-stage="(stage) => respond(() => aiApi.boardSkip(chatId, stage))"
       @reset="respond(() => aiApi.boardReset(chatId))"
       @pull="(keep) => respond(() => aiApi.boardPull(chatId, keep))"
       @moderate="moderateDraft"

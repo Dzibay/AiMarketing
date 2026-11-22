@@ -24,7 +24,20 @@ TOOL = "build_write"
 # Сколько предупреждений одной записи хранить и показывать.
 MAX_WARNINGS = 30
 # Поля брифа, которые уходят в кампанию; account_id и type после создания черновика не меняются.
-CAMPAIGN_FIELDS = ("account_id", "name", "type", "region_ids", "strategy", "daily_budget_rub", "href")
+CAMPAIGN_FIELDS = (
+    "account_id", "name", "type", "region_ids", "strategy", "priority_goals", "daily_budget_rub", "href",
+)
+
+
+def _goals(values) -> list[dict]:
+    """Ключевые цели для сравнения доски с записанным: [{goal_id, value_rub}] по goal_id, без пустых строк."""
+    out = []
+    for item in values or []:
+        try:
+            out.append({"goal_id": int(item["goal_id"]), "value_rub": round(float(item.get("value_rub") or 0), 2)})
+        except (TypeError, ValueError, KeyError):
+            continue
+    return sorted(out, key=lambda g: g["goal_id"])
 
 
 def _norm(text) -> str:
@@ -38,6 +51,24 @@ def _approved(items) -> list[dict]:
 
 def _texts(items) -> list[str]:
     return list(dict.fromkeys(str(i.get("text") or "").strip() for i in _approved(items) if str(i.get("text") or "").strip()))
+
+
+def _auto(phrase) -> bool:
+    """Автотаргетинг Директ держит в группе «фразой» ---autotargeting: это настройка группы, не фраза доски —
+    ни показывать, ни удалять её как фразу нельзя (удаление Директ отклоняет)."""
+    from app.actions import AUTOTARGETING
+
+    return str(phrase or "").strip().lower() == AUTOTARGETING
+
+
+def _phrases(items) -> list[str]:
+    """Фразы доски для записи — без автотаргетинга (мог попасть на доску, когда её подтягивали из Директа)."""
+    return [p for p in _texts(items) if not _auto(p)]
+
+
+def _own(entry: dict) -> list[str]:
+    """Записанные фразы группы — без автотаргетинга."""
+    return [p for p in entry.get("keywords") or [] if not _auto(p)]
 
 
 # --- Состояние записанного -------------------------------------------------------------------------
@@ -149,6 +180,8 @@ class _Writer:
         }
         if camp.get("daily_budget_rub"):
             spec["daily_budget_rub"] = camp["daily_budget_rub"]
+        if camp.get("priority_goals"):
+            spec["priority_goals"] = camp["priority_goals"]
         out = actions.create_campaign(
             self.user_id, account_id=int(camp["account_id"]), spec=spec, workspace_id=self.ws_id
         )
@@ -161,6 +194,7 @@ class _Writer:
             "name": spec["name"],
             "strategy": spec["strategy"],
             "daily_budget_rub": spec.get("daily_budget_rub"),
+            "priority_goals": _goals(spec.get("priority_goals")),
             "region_ids": list(camp.get("region_ids") or []),
         }
         for text in out.get("warnings") or []:
@@ -179,6 +213,9 @@ class _Writer:
             changes["name"] = camp["name"]
         if camp.get("strategy") and camp["strategy"] != applied.get("strategy"):
             changes["strategy"] = camp["strategy"]
+        goals = _goals(camp.get("priority_goals"))
+        if goals != _goals(applied.get("priority_goals")):
+            changes["priority_goals"] = goals
         daily = camp.get("daily_budget_rub") or None
         if daily != (applied.get("daily_budget_rub") or None):
             changes["daily_budget_rub"] = daily or 0
@@ -212,7 +249,7 @@ class _Writer:
         mine: dict = self.state.setdefault("groups", {})
         wanted = {}
         for group in self.build["groups"]:
-            phrases = _texts(group.get("keywords"))
+            phrases = _phrases(group.get("keywords"))
             if phrases or _approved(group.get("audiences")):
                 wanted[group["name"]] = phrases
         # Группы, которых на доске больше нет (переименовали, убрали все фразы), — из черновика.
@@ -242,7 +279,7 @@ class _Writer:
                     "audiences": [],
                 }
                 self.mark("keywords")
-            have = {_norm(p): p for p in entry.get("keywords") or []}
+            have = {_norm(p): p for p in _own(entry)}
             want = {_norm(p): p for p in phrases}
             add = [p for k, p in want.items() if k not in have]
             drop = [p for k, p in have.items() if k not in want]
@@ -542,7 +579,7 @@ def direct_snapshot(user_id: int, campaign_row_id: int) -> dict | None:
         return None
     groups = {int(g["id"]): {**g, "keywords": [], "ads": []} for g in adgroups.list_adgroups(user_id, campaign_row_id)}
     for kw in keywords.list_keywords(user_id, campaign_row_id=campaign_row_id):
-        if int(kw["adgroup_row_id"]) in groups:
+        if int(kw["adgroup_row_id"]) in groups and not _auto(kw["keyword"]):
             groups[int(kw["adgroup_row_id"])]["keywords"].append(kw["keyword"])
     for ad in ads.list_ads(user_id, campaign_row_id=campaign_row_id):
         if int(ad["adgroup_row_id"]) in groups:
@@ -575,7 +612,7 @@ def overlay(build: dict, snapshot: dict | None, state: dict) -> None:
     if snapshot is None:
         return
     mine = state.get("groups") or {}
-    ours_keywords = {name: {_norm(p) for p in g.get("keywords") or []} for name, g in mine.items()}
+    ours_keywords = {name: {_norm(p) for p in _own(g)} for name, g in mine.items()}
     by_name = {g["name"]: g for g in snapshot["groups"]}
     board = {g["name"]: g for g in build["groups"]}
     for name, direct in by_name.items():
@@ -599,6 +636,8 @@ def overlay(build: dict, snapshot: dict | None, state: dict) -> None:
                 group["texts"] = [_item(t) for t in ad.get("texts") or []]
         group["in_direct"] = True
         group["adgroup_row_id"] = direct["id"]
+        # Автотаргетинг, подтянутый раньше как фраза, — не фраза доски.
+        group["keywords"] = [i for i in group["keywords"] if not _auto(i.get("text"))]
         for item in group["keywords"]:
             item["in_direct"] = _norm(item["text"]) in keys
         for item in group["titles"]:
@@ -647,6 +686,8 @@ def changes(build: dict | None, state: dict) -> list[dict]:
         out.append(_change("campaign", "edit", f"Название: «{camp['name']}»"))
     if camp.get("strategy") and camp["strategy"] != applied.get("strategy"):
         out.append(_change("campaign", "edit", "Стратегия"))
+    if _goals(camp.get("priority_goals")) != _goals(applied.get("priority_goals")):
+        out.append(_change("campaign", "edit", "Ключевые цели"))
     daily = camp.get("daily_budget_rub") or None
     if daily != (applied.get("daily_budget_rub") or None):
         out.append(_change("campaign", "edit", f"Бюджет в день: {daily} ₽" if daily else "Бюджет в день: снять"))
@@ -659,7 +700,7 @@ def changes(build: dict | None, state: dict) -> list[dict]:
     if "keywords" in done:
         wanted = {}
         for group in build["groups"]:
-            phrases = _texts(group.get("keywords"))
+            phrases = _phrases(group.get("keywords"))
             if phrases or _approved(group.get("audiences")):
                 wanted[group["name"]] = phrases
         for name in mine:
@@ -670,10 +711,10 @@ def changes(build: dict | None, state: dict) -> list[dict]:
             entry = mine.get(name) or {}
             if name not in mine:
                 out.append(_change("group", "add", name, name))
-            have = {_norm(p) for p in entry.get("keywords") or []}
+            have = {_norm(p) for p in _own(entry)}
             want = {_norm(p): p for p in phrases}
             out += [_change("keyword", "add", p, name) for k, p in want.items() if k not in have]
-            out += [_change("keyword", "remove", p, name) for p in entry.get("keywords") or [] if _norm(p) not in want]
+            out += [_change("keyword", "remove", p, name) for p in _own(entry) if _norm(p) not in want]
     if done & {"keywords", "negatives"}:
         want = _texts(build.get("negatives"))
         have = state.get("negatives")
@@ -765,14 +806,14 @@ def drift(snapshot: dict | None, state: dict, queue: list[dict] | None = None) -
         if direct["name"] != name:
             out.append(_change("group", "edit", direct["name"], name, conflict=name in groups_touched))
         have = {_norm(k): k for k in direct["keywords"]}
-        ours = {_norm(p) for p in entry.get("keywords") or []}
+        ours = {_norm(p) for p in _own(entry)}
         out += [
             _change("keyword", "add", k, name, conflict=differs("keyword", name, k, "add"))
             for key, k in have.items() if key not in ours
         ]
         out += [
             _change("keyword", "remove", p, name, conflict=differs("keyword", name, p, "remove"))
-            for p in entry.get("keywords") or [] if _norm(p) not in have
+            for p in _own(entry) if _norm(p) not in have
         ]
         if entry.get("ad"):
             ad = _direct_ad(direct, entry["ad"])

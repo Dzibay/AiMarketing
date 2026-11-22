@@ -356,16 +356,29 @@
             aria-label="Комментарий к шагу"
           />
           <div class="board-decision__buttons">
+            <!-- Комментарий — это просьба переделать: шаг не согласуется, ИИ покажет его заново с правкой. -->
             <button
+              v-if="comment.trim()"
+              class="btn btn--accent"
+              type="button"
+              :disabled="disabled"
+              v-tip="'Шаг не согласуется — ИИ покажет его заново с учётом комментария'"
+              @click="redo(s)"
+            >
+              Переделать по комментарию
+            </button>
+            <button
+              v-else
               class="btn btn--accent"
               type="button"
               :disabled="disabled || stepBlocked(s) || (!stepChosen(s) && !briefDirty(s))"
               v-tip="`Согласовать отмеченное (${stepChosen(s)}) — ИИ подготовит следующий шаг`"
               @click="next(s)"
             >
-              {{ comment.trim() ? 'Дальше с правкой' : 'Дальше' }} →
+              Дальше →
             </button>
             <button
+              v-if="!comment.trim()"
               class="btn btn--ghost"
               type="button"
               :disabled="disabled"
@@ -392,7 +405,7 @@
                 class="btn btn--ghost"
                 type="button"
                 :disabled="disabled"
-                @click="emit('ask', `Шаг «${s.label}» пропускаем — переходи к следующему.`)"
+                @click="skipUnprepared(s)"
               >
                 Пропустить
               </button>
@@ -466,7 +479,7 @@ const props = defineProps({
 // write — «Применить в Директ» (очередь правок и незаписанное); reset — сбросить очередь правок;
 // pull — плашка «В Директе изменилось» (keep: false — «Подтянуть», true — «Оставить мои»);
 // moderate — отправить черновик на модерацию.
-const emit = defineEmits(['decide', 'board', 'draft', 'ask', 'write', 'reset', 'pull', 'moderate'])
+const emit = defineEmits(['decide', 'board', 'draft', 'ask', 'write', 'reset', 'pull', 'moderate', 'skip-stage'])
 
 // --- Черновик в Директе (сборка по шагам) -------------------------------------------------------
 
@@ -584,12 +597,13 @@ const SECTION_OF = {
   settings: 'settings',
 }
 // Проверки «Готовности», которые относятся к шагу; BLOCKING — красные из них не дают нажать «Дальше»
-// (их снимают галочками: больше 7 заголовков, лишние картинки, ссылки и уточнения).
+// (их снимают галочками: больше 7 заголовков, лишние картинки, ссылки и уточнения). Требования ТЗ (req_*)
+// проверяет сервер на «Дальше» — по отмеченному; здесь они видны заранее.
 const STEP_CHECKS = {
-  groups: ['keywords'],
-  ads: ['ads', 'limits', 'unique'],
+  groups: ['keywords', 'req_keywords'],
+  ads: ['ads', 'limits', 'unique', 'req_titles', 'req_texts', 'req_banned'],
   images: ['images'],
-  extras: ['extras', 'link'],
+  extras: ['extras', 'link', 'req_sitelinks', 'req_callouts', 'req_banned'],
 }
 const BLOCKING = new Set(['limits', 'images', 'extras'])
 const STATUS = {
@@ -598,6 +612,7 @@ const STATUS = {
   todo: 'впереди',
   skipped: 'пропущено',
   rejected: 'ИИ переделывает',
+  partial: 'не во всех группах',
 }
 const DRAFT_TEXT = { pending: 'черновик ждёт решения', approved: 'черновик создаётся', done: 'черновик создан', error: 'ошибка' }
 const DRAFT_ASK = 'Все шаги согласованы — собери черновик кампании из согласованного на доске.'
@@ -989,6 +1004,12 @@ async function decideStep(step, how) {
 const next = (step) => decideStep(step, 'next')
 const redo = (step) => decideStep(step, 'redo')
 const skip = (step) => decideStep(step, 'skip')
+
+// Шаг, который ИИ ещё не подготовил: пропуск записывает сервер — без хода ИИ. Пропускает только маркетолог.
+function skipUnprepared(step) {
+  const key = step.stages.find((k) => (props.build.stages.find((s) => s.key === k)?.status || 'todo') === 'todo')
+  if (key) emit('skip-stage', key)
+}
 
 /** Прошлый шаг: попросить ИИ переделать — он покажет изменения таблицей этого этапа. */
 function askRedo(step) {

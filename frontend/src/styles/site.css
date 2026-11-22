@@ -4813,6 +4813,19 @@ button.board-chips__text:disabled {
   width: 100%;
 }
 
+.board-brief__goals {
+  display: grid;
+  gap: 0.4rem;
+  justify-items: start;
+}
+
+.board-brief__goal {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 9rem auto;
+  gap: 0.5rem;
+  width: 100%;
+}
+
 .board-brief__limits > summary {
   cursor: pointer;
   font-weight: 600;

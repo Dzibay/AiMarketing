@@ -2198,8 +2198,25 @@ def _brief_campaign(ctx: Context, raw, *, partial: bool = False, loose: bool = F
         out["region_ids"] = _check_region_ids(ctx.user_id, raw["region_ids"])
     elif not partial and not loose:
         raise YandexError("args", "campaign.region_ids — регионы показа (id из справочника Директа, find_regions)")
+    goals = raw.get("priority_goals")
+    if goals not in (None, "", []):
+        if not isinstance(goals, list):
+            raise YandexError("args", "campaign.priority_goals — список {goal_id, value_rub}")
+        parsed = actions._priority_goals(goals)
+        if not parsed:
+            raise YandexError("args", "campaign.priority_goals — в списке нет целей с goal_id")
+        out["priority_goals"] = [{"goal_id": g["GoalId"], "value_rub": g["Value"] / 1_000_000} for g in parsed]
     if raw.get("strategy") is not None:
-        _check_spec_money(ctx, {"strategy": raw["strategy"], "type": out.get("type") or "TEXT_CAMPAIGN"})
+        # Ключевые цели проверяются вместе со стратегией: без них стратегия по нескольким целям не пройдёт.
+        # В «Настройках» без своих целей — цели согласованного брифа.
+        check_goals = out.get("priority_goals")
+        if check_goals is None and partial:
+            build, _created = _chat_build(ctx) if ctx.chat_id is not None else (None, None)
+            check_goals = ((build or {}).get("campaign") or {}).get("priority_goals")
+        _check_spec_money(
+            ctx,
+            {"strategy": raw["strategy"], "type": out.get("type") or "TEXT_CAMPAIGN", "priority_goals": check_goals},
+        )
         out["strategy"] = dict(raw["strategy"])
     if raw.get("daily_budget_rub") not in (None, ""):
         try:
@@ -6649,7 +6666,8 @@ def _project_prompt(ctx: Context) -> str:
         "«Загружу свои» — попроси загрузить их кнопкой «Загрузить» в группах на доске и написать, когда готово "
         "загруженное приходит правками на доске и уже согласовано, таблица не нужна. «Сгенерировать по "
         "описанию» — generate_images по каждой группе (сцена под её оффер, без надписей и логотипов), затем "
-        "таблица stage=images. «Без картинок» — этап пропусти. В группе до 5 картинок; в create_campaign "
+        "таблица stage=images. «Без картинок» — таблицу не готовь, попроси нажать «Пропустить» на шаге «Картинки» "
+        "(необязательные шаги пропускает только маркетолог). В группе до 5 картинок; в create_campaign "
         "согласованные хэши — в ad.extras.image_hashes своей группы. 7) Ссылка и расширения — "
         "propose_items stage=extras: ссылка или шаблон проекта; быстрые ссылки — строка на ссылку с "
         "section «Быстрые ссылки» (текст до 30 знаков, ссылка, описание до 60); уточнения — строка на уточнение "
@@ -7042,6 +7060,9 @@ BUILD_STAGES = {
     "settings": "Настройки",
 }
 _BUILD_OPTIONAL = {"negatives", "audiences", "images", "extras"}
+# Необязательные этапы, которые в мастере доски — свой шаг с «Пропустить»: их пропускает только маркетолог.
+# Минус-фразы и аудитории — часть шага «Группы и фразы»: начатый следующий этап их закрывает, как раньше.
+_BUILD_OWN_STEPS = {"images", "extras"}
 _BUILD_STARTS = {"goals", "analysis"}
 _BUILD_REQUIRED = ("goals", "analysis", "keywords", "ads", "settings")
 _BUILD_FACTS = {"goals": "goals", "analysis": "directions", "extras": "extras", "settings": "settings"}
@@ -8151,16 +8172,30 @@ def campaign_build(actions: list[dict], *, link_template: bool = False) -> dict 
     counts["ads"] = sum(len(_checked(g["titles"])) + len(_checked(g["texts"])) for g in groups)
     counts["audiences"] = sum(len(_checked(g["audiences"])) for g in groups)
     counts["images"] = sum(len(_checked(g.get("images") or [])) for g in groups)
+    # Объявления согласованы, но не во всех группах (ИИ прислал правку одной группы, а остальные так и не собрал) —
+    # этап не пройден: «partial», пока у каждой группы с фразами нет заголовка и текста.
+    ads_missing = [
+        g["name"] for g in groups
+        if (_checked(g["keywords"]) or _checked(g["audiences"]))
+        and not (_checked(g["titles"]) and _checked(g["texts"]))
+    ]
+    if status.get("ads") == "done" and ads_missing:
+        status["ads"] = "partial"
 
     held_stages = {(a.get("args") or {}).get("stage") for a in held} - staged
     if shared_negatives and "keywords" in held_stages:
         held_stages.add("negatives")
     stages = []
     later_started = False
+    # Кампания уже создана старой карточкой create_campaign — сборка окончена, ждать необязательных шагов нечего.
+    created = draft is not None and draft["status"] == "done"
     for key in reversed(BUILD_STAGES):
         state = status.get(key)
         if state is None:
-            state = "skipped" if key in _BUILD_OPTIONAL and later_started else "todo"
+            # Свой шаг мастера пропускает только маркетолог («Пропустить»): начатый следующий этап его не закрывает.
+            # Старая доска одним согласованием (held) или уже созданная кампания — как раньше, закрывает.
+            skippable = key in _BUILD_OPTIONAL and (key not in _BUILD_OWN_STEPS or bool(held) or board_approved or created)
+            state = "skipped" if skippable and later_started else "todo"
         else:
             later_started = True
         stages.append(
@@ -8172,6 +8207,7 @@ def campaign_build(actions: list[dict], *, link_template: bool = False) -> dict 
                 "action_id": last_table.get(key),
                 # Ждёт не своего решения, а общего согласования доски.
                 "held": state == "pending" and key in held_stages,
+                **({"missing_groups": ads_missing[:20]} if key == "ads" and state == "partial" else {}),
             }
         )
     stages.reverse()
@@ -8204,7 +8240,8 @@ def campaign_build(actions: list[dict], *, link_template: bool = False) -> dict 
         "board_approved": board_approved,
         # Обязательные этапы, которых на доске ещё нет: с ними одно согласование черновик не создаст.
         "missing": [
-            s["label"] for s in stages if s["key"] not in _BUILD_OPTIONAL and s["status"] in ("todo", "rejected")
+            s["label"] for s in stages
+            if s["key"] not in _BUILD_OPTIONAL and s["status"] in ("todo", "rejected", "partial")
         ],
     }
     build["checks"] = _build_checks(build, link_template=link_template)
@@ -8244,6 +8281,7 @@ _STAGE_STATE = {
     "rejected": "отклонено маркетологом",
     "todo": "не начато",
     "skipped": "пропущено",
+    "partial": "согласовано не во всех группах",
 }
 # Сколько знаков JSON get_build отдаёт на группы и на минус-фразы: вместе с целями и настройками ответ
 # влезает в TOOL_RESULT_LIMIT, остальные группы — следующим вызовом.
@@ -8384,8 +8422,22 @@ def _build_next(build: dict) -> str:
         return "ждут решения маркетолога: " + ", ".join(waiting)
     optional: list[str] = []
     for key in BUILD_STAGES:
-        if status.get(key) not in ("todo", "rejected"):
+        if status.get(key) not in ("todo", "rejected", "partial"):
             continue
+        if status[key] == "partial":
+            bare = next((s.get("missing_groups") or [] for s in build["stages"] if s["key"] == key), [])
+            return (
+                f"этап «{BUILD_STAGES[key]}» не закончен: нет объявления (заголовков и текстов) в группах "
+                + ", ".join(f"«{g}»" for g in bare)
+                + " — покажи таблицу объявлений для этих групп; готовые группы не трогай"
+            )
+        if key in _BUILD_OWN_STEPS and not held:
+            # Мастер по шагам: необязательный шаг тоже готовим — пропустить его может только маркетолог.
+            return (
+                f"следующий шаг — «{BUILD_STAGES[key]}» (необязательный): подготовь его таблицу; если кампании он "
+                "правда не нужен, коротко скажи почему и предложи маркетологу нажать «Пропустить» — сам шаг не "
+                "пропускай и к следующему не переходи"
+            )
         if key in _BUILD_OPTIONAL:
             optional.append(f"«{BUILD_STAGES[key]}»")
             continue
@@ -9772,6 +9824,45 @@ def edit_board(user_id: int, chat_id: int, ops, *, pulled: bool = False) -> dict
     return get_chat(user_id, chat_id)
 
 
+def skip_stage(user_id: int, chat_id: int, stage: str) -> dict:
+    """«Пропустить» необязательный шаг мастера, который ИИ ещё не подготовил: этап пройден без строк — как
+    «Пропустить» у его таблицы. Пропускает только маркетолог: ИИ сам этапы не пропускает. Ответ — чат целиком."""
+    if stage not in _BUILD_OPTIONAL:
+        raise YandexError("args", "Пропустить можно только необязательный шаг")
+    ctx = _chat_context(user_id, chat_id)
+    build, _created = _chat_build(ctx)
+    if not _build_open(build):
+        raise YandexError("decided", "Сборки кампании в этом чате нет — обновите страницу")
+    state = next((s["status"] for s in build["stages"] if s["key"] == stage), "todo")
+    if state == "pending":
+        raise YandexError("decided", "ИИ уже подготовил этот шаг — решите его кнопками шага")
+    if state in ("done", "skipped"):
+        return get_chat(user_id, chat_id)
+    with pool.connection() as conn:
+        chat = _require_chat(conn, user_id, chat_id, lock=True)
+        if _chat_out(chat)["status"] == "running":
+            raise YandexError("busy", "ИИ ещё отвечает — дождитесь ответа")
+        anchor = conn.execute("SELECT MAX(id) AS id FROM ai_messages WHERE chat_id = %s", (chat_id,)).fetchone()["id"]
+        if anchor is None:
+            raise YandexError("decided", "Сборки кампании в этом чате нет — обновите страницу")
+        conn.execute(
+            """
+            INSERT INTO ai_actions
+                (chat_id, message_id, user_id, tool_call_id, tool, args, summary, category, status, auto, result,
+                 decided_at)
+            VALUES (%s, %s, %s, '', 'propose_items', %s, %s, '', 'done', FALSE, %s, NOW())
+            """,
+            (
+                chat_id, anchor, user_id,
+                Jsonb({"stage": stage, "title": BUILD_STAGES[stage], "columns": [], "rows": [], "skipped_by": "board"}),
+                f"Шаг «{BUILD_STAGES[stage]}» пропущен",
+                Jsonb({"approved_rows": [], "removed_rows": [], "skipped": True}),
+            ),
+        )
+        conn.execute("UPDATE ai_chats SET updated_at = NOW() WHERE id = %s", (chat_id,))
+    return get_chat(user_id, chat_id)
+
+
 # --- Точечная перегенерация на доске -------------------------------------------------------------
 #
 # ↻ у заголовков, текстов, фраз, минус-фраз, уточнений (списком) и у одной строки (заголовок, текст, быстрая
@@ -9993,7 +10084,31 @@ def _brief_missing(form: dict, *, link_template: bool) -> list[str]:
         missing.append("регион")
     if not form.get("href") and not link_template:
         missing.append("посадочная ссылка")
+    if form.get("multi_goals"):
+        # Оплата за конверсии по нескольким целям: Директ требует недельный бюджет и от 2 целей с ценностью.
+        if not form.get("weekly_budget_rub"):
+            missing.append("бюджет в неделю")
+        if len(_brief_goal_rows(form.get("priority_goals"))) < 2:
+            missing.append("2 цели с ценностью от 0,3 ₽")
     return missing
+
+
+def _brief_goal_rows(values) -> list[dict]:
+    """Ключевые цели формы, которые можно отдать в Директ: цель выбрана, ценность от 0,3 ₽, без повторов."""
+    out: list[dict] = []
+    for item in values or []:
+        try:
+            goal_id = int(item.get("goal_id"))
+            value = round(float(item.get("value_rub") or 0), 2)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if goal_id > 0 and value >= 0.3 and all(g["goal_id"] != goal_id for g in out):
+            out.append({"goal_id": goal_id, "value_rub": value})
+    return out
+
+
+def _multi_kind(strategy) -> bool:
+    return isinstance(strategy, dict) and str(strategy.get("search") or "").upper().endswith("_MULTIPLE_GOALS")
 
 
 def brief_form(user_id: int, ws: dict, action: dict, *, link_template: bool) -> dict:
@@ -10025,6 +10140,11 @@ def brief_form(user_id: int, ws: dict, action: dict, *, link_template: bool) -> 
         found = _LINK_RE.search(_brief_row_value(rows.get("href")))
         href = found.group(0) if found and found.group(0).startswith("http") else ""
     region_ids = [int(r) for r in camp.get("region_ids") or []]
+    goals = [
+        {"goal_id": int(g["goal_id"]), "value_rub": g.get("value_rub")}
+        for g in camp.get("priority_goals") or [] if isinstance(g, dict) and str(g.get("goal_id") or "").isdigit()
+    ]
+    multi = bool(args.get("multi_goals")) or _multi_kind(strategy)
     form = {
         "account_id": camp.get("account_id") or (accounts[0]["id"] if len(accounts) == 1 else None),
         "name": camp.get("name") or "",
@@ -10032,7 +10152,10 @@ def brief_form(user_id: int, ws: dict, action: dict, *, link_template: bool) -> 
         "product": _brief_row_value(rows.get("product")),
         "region_ids": region_ids,
         "weekly_budget_rub": float(weekly) if weekly not in (None, "") else None,
-        "goal_id": strategy.get("goal_id") or ws.get("goal_id") or None,
+        # Цель по умолчанию — цель проекта, только пока маркетолог не выбрал несколько целей.
+        "goal_id": None if multi else strategy.get("goal_id") or ws.get("goal_id") or None,
+        "multi_goals": multi,
+        "priority_goals": goals,
         "banned_words": list(req.get("banned_words") or []),
         "other": "\n".join(req.get("other") or []),
         **{key: req.get(key) for key in REQ_COUNTS},
@@ -10074,14 +10197,26 @@ def _brief_number(raw, what: str, *, integer: bool = False):
     return number or None
 
 
-def _brief_strategy(old: dict, weekly: float | None, goal_id: int | None) -> dict | None:
+def _brief_strategy(old: dict, weekly: float | None, goal_id: int | None, *, multi: bool = False) -> dict | None:
     """Стратегия по форме: недельный бюджет и цель. Свою стратегию ИИ (CPA, ручные ставки…) не меняем — только её
-    бюджет и цель; без стратегии — «Максимум конверсий» с целью или «Максимум кликов». None — стратегии нет
-    (её зададут «Настройки»)."""
+    бюджет и цель; без стратегии — «Максимум конверсий» с целью или «Максимум кликов». multi — несколько ключевых
+    целей: оплата за конверсии по нескольким целям (или своя стратегия ИИ по нескольким целям). None — стратегии нет
+    (её зададут «Настройки» или маркетолог допишет бюджет)."""
     from app import actions
 
     old = dict(old or {})
     kind = str(old.get("search") or "")
+    if multi:
+        if not weekly:
+            return None
+        if not _multi_kind(old):
+            old = {"network": "SERVING_OFF", "search": "PAY_FOR_CONVERSION_MULTIPLE_GOALS"}
+        old.pop("goal_id", None)
+        old["weekly_budget_rub"] = weekly
+        return old
+    if _multi_kind(old):
+        # Несколько целей сняли — стратегия по одной цели или кликам, как у нового брифа.
+        old, kind = {}, ""
     if kind in ("", *_WEEKLY_KINDS):
         if not weekly:
             return None
@@ -10143,6 +10278,8 @@ def _clean_brief_form(raw) -> dict:
         "region_ids": raw.get("region_ids") if isinstance(raw.get("region_ids"), list) else [],
         "weekly_budget_rub": _brief_number(raw.get("weekly_budget_rub"), "Бюджет в неделю"),
         "goal_id": _brief_number(raw.get("goal_id"), "Цель", integer=True),
+        "multi_goals": bool(raw.get("multi_goals")),
+        "priority_goals": _brief_goal_rows(raw.get("priority_goals") if isinstance(raw.get("priority_goals"), list) else []),
         "banned_words": banned if isinstance(banned, (list, str)) else [],
         "other": [line.strip() for line in other[:BRIEF_OTHER_MAX].splitlines() if line.strip()],
         **{key: raw.get(key) for key in REQ_COUNTS},
@@ -10169,7 +10306,18 @@ def save_brief(user_id: int, chat_id: int, raw) -> dict:
     original = table["args"]
     args = copy.deepcopy(original)
     old = args.get("campaign") or {}
-    strategy = _brief_strategy(old.get("strategy") or {}, form["weekly_budget_rub"], form["goal_id"])
+    multi = form["multi_goals"]
+    # Одна цель — ключевые цели в форме не правятся: какие дал ИИ, такие и остаются; а если маркетолог сам ушёл
+    # с «Нескольких целей» на одну — снимаются вместе со стратегией по нескольким целям.
+    was_multi = bool(original.get("multi_goals")) or _multi_kind(old.get("strategy"))
+    goals = form["priority_goals"] if multi else [] if was_multi else list(old.get("priority_goals") or [])
+    # Стратегия по нескольким целям — только когда Директ её примет: от 2 целей; пока их меньше, бриф хранит цели
+    # без стратегии, «Дальше» ждёт (_brief_missing).
+    strategy = _brief_strategy(
+        old.get("strategy") or {}, form["weekly_budget_rub"], None if multi else form["goal_id"], multi=multi
+    )
+    if multi and len(goals) < 2:
+        strategy = None
     campaign = _brief_campaign(
         ctx,
         {
@@ -10178,6 +10326,7 @@ def save_brief(user_id: int, chat_id: int, raw) -> dict:
             "name": form["name"],
             "region_ids": form["region_ids"],
             "href": form["href"],
+            **({"priority_goals": goals} if goals else {}),
             **({"strategy": strategy} if strategy else {}),
         },
         loose=True,
@@ -10187,19 +10336,26 @@ def save_brief(user_id: int, chat_id: int, raw) -> dict:
         "banned_words": form["banned_words"],
         "other": form["other"],
     })
-    goal_id = form["goal_id"]
+    goal_id = None if multi else form["goal_id"]
     ids = campaign.get("region_ids") or []
     values = {
         "name": campaign.get("name") or "",
         "product": form["product"],
         "region": geo.region_label(ids, geo.cached_regions()) if ids else "",
         "budget": f"{_money(form['weekly_budget_rub'])} в неделю" if form["weekly_budget_rub"] else "",
-        "goal": (_goal_names(ctx).get(int(goal_id)) or f"цель {goal_id}") if goal_id else "",
+        "goal": (
+            _goals_text(goals, _goal_names(ctx)) if multi and goals
+            else (_goal_names(ctx).get(int(goal_id)) or f"цель {goal_id}") if goal_id else ""
+        ),
         "href": campaign.get("href") or "",
         "limits": requirements_text(requirements),
     }
     args["campaign"] = campaign
     args["requirements"] = requirements
+    if multi:
+        args["multi_goals"] = True
+    else:
+        args.pop("multi_goals", None)
     args["rows"] = _brief_rows(args.get("rows") or [], len(args.get("columns") or []), values)
     with pool.connection() as conn:
         chat = _require_chat(conn, user_id, chat_id, lock=True)
@@ -10228,6 +10384,49 @@ def _brief_gate(user_id: int, row: dict) -> None:
     form = brief_form(user_id, ctx.ws, row, link_template=bool(_ws_link_template(ctx.ws)))
     if form["missing"]:
         raise YandexError("args", "Заполните в брифе: " + ", ".join(form["missing"]))
+
+
+# Требования ТЗ, которые проверяет «Дальше» шага (docs/board-plan.md): ключи проверок «Готовности».
+_STAGE_REQ_CHECKS = {
+    "keywords": ("req_keywords",),
+    "ads": ("req_titles", "req_texts", "req_banned"),
+    "extras": ("req_sitelinks", "req_callouts", "req_banned"),
+}
+
+
+def _requirements_gate(user_id: int, row: dict, chosen: list[int]) -> None:
+    """«Дальше» шага мастера: требования ТЗ к этому шагу (сколько заголовков, текстов, фраз, быстрых ссылок,
+    уточнений; запрещённые слова) — на доске, какой она станет после согласования отмеченного. Не выполнены —
+    шаг не согласуется: маркетолог отметит недостающее или отправит ИИ «Переделать»."""
+    from app.actions import _ws_link_template
+
+    payload = row.get("args") or {}
+    keys = _STAGE_REQ_CHECKS.get(payload.get("stage"))
+    if not keys or payload.get("held"):
+        return
+    ctx = _chat_context(user_id, row["chat_id"])
+    with pool.connection() as conn:
+        actions = conn.execute(
+            "SELECT * FROM ai_actions WHERE chat_id = %s AND tool = ANY(%s) ORDER BY id",
+            (row["chat_id"], list(_BUILD_TOOLS)),
+        ).fetchall()
+    after = []
+    for action in actions:
+        action = dict(action)
+        if action["id"] == row["id"]:
+            action["status"] = "done"
+            action["result"] = {"approved_rows": list(chosen)}
+        after.append(action)
+    build = campaign_build(after, link_template=bool(_ws_link_template(ctx.ws)))
+    if not build:
+        return
+    bad = [c for c in build["checks"] if c["key"] in keys and c["state"] == "bad"]
+    if bad:
+        raise YandexError(
+            "args",
+            "Не выполнены требования ТЗ: " + "; ".join(f"{c['label'][4:]} — {c['note']}" for c in bad)
+            + ". Отметьте недостающее или нажмите «Переделать» с комментарием — ИИ дополнит шаг.",
+        )
 
 
 _BRIEF_FILL_SYSTEM = (
@@ -12373,6 +12572,7 @@ def decide_items(
         chosen = _numbers(rows, [r["n"] for r in table])
         if not chosen:
             raise YandexError("args", "Отметьте хотя бы одну строку или отклоните таблицу")
+        _requirements_gate(user_id, row, chosen)
         result = {
             "approved_rows": chosen,
             "removed_rows": [r["n"] for r in table if r["n"] not in chosen],

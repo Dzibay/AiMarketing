@@ -47,6 +47,7 @@ def card(monkeypatch):
     monkeypatch.setattr(ai_agent, "_pending_interactive", pending)
     monkeypatch.setattr(ai_agent, "_close_interactive", close)
     monkeypatch.setattr(ai_agent, "_submit", lambda user_id, chat_id, marker: fake.submitted.append(marker))
+    monkeypatch.setattr(ai_agent, "_requirements_gate", lambda user_id, row, chosen: None)  # доска сборки — из БД
     return fake
 
 

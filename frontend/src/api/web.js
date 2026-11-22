@@ -391,6 +391,8 @@ export const aiApi = {
   boardBrief: (chatId, form) => put(`/api/web/ai/chats/${chatId}/board/brief`, { form }),
   /** «ИИ заполнит по сайту»: { site } → { form, regions, usage }; форму не сохраняет. */
   boardBriefFill: (chatId, site) => post(`/api/web/ai/chats/${chatId}/board/brief/fill`, { site }),
+  /** «Пропустить» необязательный шаг, который ИИ ещё не подготовил → чат целиком. */
+  boardSkip: (chatId, stage) => post(`/api/web/ai/chats/${chatId}/board/skip`, { stage }),
   /** Черновик, собранный по шагам, — на модерацию → чат целиком. */
   boardModerate: (chatId) => post(`/api/web/ai/chats/${chatId}/board/moderate`, {}),
   /** Доска готовой кампании из Директа: { campaign, groups, negatives }. */
