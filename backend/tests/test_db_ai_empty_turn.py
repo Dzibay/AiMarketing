@@ -1,8 +1,9 @@
-"""Пустых ответов нет (docs/board-plan.md, пункт 7): ход кончился без текста — сервис пишет итог сам.
-В сборке — какой шаг согласован и какой следующий, с кнопкой-подсказкой; вне сборки — что ИИ смотрел."""
+"""Пустых ответов нет (docs/board-plan.md, пункт 7): ход кончился без текста — сначала один раз просим модель
+дописать ответ; не дописала — сервис пишет итог сам. В сборке — какой шаг согласован и какой следующий,
+с кнопкой-подсказкой; вне сборки — что ИИ смотрел."""
 
 from app import ai_agent
-from tests.test_db_ai import _call, _seed, _start, _text, _turn
+from tests.test_db_ai import _call, _seed, _start, _suggest, _text, _turn
 from tests.test_db_ai import _secret  # noqa: F401 — автофикстура
 from tests.test_db_ai_build_memory import GOALS, _approve
 from tests.test_db_ai_build_sync import CAMPAIGN, FakeDirect, _wizard
@@ -16,8 +17,10 @@ def _last(user, chat):
 
 def test_empty_answer_after_reads_gets_a_summary(db, monkeypatch):
     s = _seed(db)
-    _fake, out = _start(s["user"], s["chat"], "Как дела у кампаний?", monkeypatch, _call("list_campaigns", {}), EMPTY)
-    assert out["status"] == "idle"
+    # Модель молчит и после просьбы дописать — итог пишет сервис.
+    fake, out = _start(s["user"], s["chat"], "Как дела у кампаний?", monkeypatch, _call("list_campaigns", {}), EMPTY, EMPTY)
+    assert out["status"] == "idle" and len(fake.calls) == 3
+    assert fake.calls[2][-1] == {"role": "user", "content": ai_agent.EMPTY_TURN_NUDGE}
     last = _last(s["user"], s["chat"])
     assert last["content"].startswith("Посмотрел данные (1 источник), но ответ не написал.")
     assert last["followups"] == ["Ответь по тому, что посмотрел"]
@@ -37,10 +40,29 @@ def test_build_turn_without_text_names_the_next_step(db, monkeypatch):
     _start(user, chat, "Сделай кампанию на окна", monkeypatch, _wizard("goals", GOALS, campaign=CAMPAIGN))
     _approve(user, chat)
     # После «Дальше» сервис пишет черновик, а модель молча заканчивает ход — без таблицы шага «Анализ».
-    _turn(user, chat, monkeypatch, EMPTY)
+    _turn(user, chat, monkeypatch, EMPTY, EMPTY)
     last = _last(user, chat)
     assert last["content"] == (
         "Готово: шаг «Цели» согласован и записан в черновик. "
         "Следующий шаг — «Анализ»: ИИ подготовит его по кнопке ниже."
     )
     assert last["followups"] == ["Подготовь шаг «Анализ»"]
+
+
+def test_empty_answer_is_asked_to_be_written_once(db, monkeypatch):
+    s = _seed(db)
+    user, chat = s["user"], s["chat"]
+    # Одни подсказки без текста (частый ответ «думающих» моделей) — просим дописать, и ответ появляется.
+    fake, out = _start(
+        user, chat, "Как дела у кампаний?", monkeypatch,
+        _call("list_campaigns", {}), _suggest(["Покажи по дням"]), _text("Обе кампании идут ровно."),
+    )
+    assert out["status"] == "idle" and len(fake.calls) == 3
+    assert fake.calls[2][-1]["content"] == ai_agent.EMPTY_TURN_NUDGE
+    last = _last(user, chat)
+    assert last["content"] == "Обе кампании идут ровно." and last["followups"] == ["Покажи по дням"]
+    # Просьба — только в запросе: в чате её нет, и следующий ход её не видит.
+    messages = ai_agent.get_chat(user, chat)["messages"]
+    assert not any(m["content"] == ai_agent.EMPTY_TURN_NUDGE for m in messages)
+    fake, _ = _start(user, chat, "А по дням?", monkeypatch, _text("По дням ровно."))
+    assert not any(m.get("content") == ai_agent.EMPTY_TURN_NUDGE for m in fake.calls[0])

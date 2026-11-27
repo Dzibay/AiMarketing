@@ -348,9 +348,10 @@ export function provideChat({ general, ws, basePath, reloadWs, panel = false, pa
     for (const call of m.tool_calls || []) {
       const raw = results.get(call.id)
       // Вопросы без карточки (на всё уже ответили или ошибка в аргументах) — обычный шаг с ответом.
-      if (call.kind === 'ask' && byCall.has(call.id)) {
-        const action = byCall.get(call.id)
-        asks.push({ ...action, key: `a${action.id}`, plaque: plaqueText(action) })
+      // Вопрос о ref стоит на месте действия со ссылкой: вызов — запись, а карточка у него — вопросов.
+      const asked = byCall.get(call.id)
+      if (asked && (call.kind === 'ask' || asked.kind === 'ask')) {
+        asks.push({ ...asked, key: `a${asked.id}`, plaque: plaqueText(asked) })
       } else if (call.write) {
         const action = byCall.get(call.id)
         if (action && onBoard.value.has(action.id)) {

@@ -1049,6 +1049,13 @@ def _t_links(ctx: Context, args: dict) -> dict:
         c.pop("ad_links", None)  # те же объявления, что в ads, — модели хватит одного списка
     if not out["configured"]:
         out["note"] = "Шаблон ссылки сайта не задан — попроси маркетолога задать его в настройках проекта"
+    elif not out["campaigns"]:
+        # Пустой список читался как «кампаний нет» (чат 95): в нём только кампании с косяками.
+        out["note"] = (
+            f"Проверено кампаний: {out['checked']} — ссылки у всех по шаблону (с учётом ref, выбранного для кампании)"
+            if out["checked"]
+            else "Проверять нечего: названные кампании не привязаны к этому проекту или в архиве"
+        )
     return out
 
 
@@ -3376,9 +3383,38 @@ def _extras_scope(ctx: Context, args: dict) -> list[dict]:
     return rows
 
 
+_EXTRA_KINDS = {"sitelinks": "быстрые ссылки", "callouts": "уточнения", "image_hashes": "картинки"}
+
+
+def _extras_clear_args(args: dict) -> dict:
+    """Убрать расширение у многих объявлений — только явным clear: пустой список в extras модель передавала,
+    когда хотела заменить адреса быстрых ссылок, и снимала их у всех объявлений кампании (чат 96)."""
+    clear = args.get("clear")
+    clear = [] if clear in (None, "") else clear
+    if not isinstance(clear, list) or any(k not in _EXTRA_KINDS for k in clear):
+        raise YandexError("args", f"clear — список из {', '.join(_EXTRA_KINDS)}")
+    extras = dict(args["extras"]) if isinstance(args.get("extras"), dict) else None
+    for key in _EXTRA_KINDS:
+        value = (extras or {}).get(key)
+        if key in clear and value:
+            raise YandexError("args", f"{key}: либо новый набор в extras, либо clear — не оба сразу")
+        if value == [] and key not in clear:
+            raise YandexError(
+                "args",
+                f"Пустой extras.{key} убрал бы {_EXTRA_KINDS[key]} у всех объявлений. Заменить адреса или тексты — "
+                f"передай полный новый набор (текущий — get_campaign_extras). Убрать совсем — только если маркетолог "
+                f'прямо просил: clear: ["{key}"]',
+            )
+    out = {k: v for k, v in args.items() if k != "clear"}
+    if clear:
+        out["extras"] = {**(extras or {}), **{k: [] for k in clear}}
+    return out
+
+
 def _extras_scope_args(ctx: Context, args: dict) -> dict:
     """«Вся кампания» и «эти группы» → явный список объявлений: маркетолог видит каждое и может снять галочку,
     а выполняется ровно то, что было в карточке, даже если в кампании с тех пор появились новые объявления."""
+    args = _extras_clear_args(args)
     rows = _extras_scope(ctx, args)
     return {**{k: v for k, v in args.items() if k not in _EXTRAS_SCOPES}, "ad_row_ids": [int(r["id"]) for r in rows]}
 
@@ -6172,12 +6208,19 @@ TOOLS = [
         f"карточкой (до {MAX_EXTRAS_ADS} объявлений). Кому — одним из способов: campaign_row_id (все объявления "
         "кампании), adgroup_row_ids (все объявления этих групп) или ad_row_ids. Тексты объявлений не трогает. "
         "Набор ссылок создаётся в кабинете один раз; объявление, где всё уже так, не меняется и на модерацию не "
-        "уходит. В карточке маркетолог видит каждое объявление и может снять галочку. Откат — в журнале.",
+        "уходит. В карточке маркетолог видит каждое объявление и может снять галочку. Откат — в журнале. "
+        "Заменить адреса или тексты быстрых ссылок — полный новый набор в extras.sitelinks; пустой список здесь "
+        "не принимается, убрать расширение совсем — clear.",
         {
             "campaign_row_id": {**_ID, "description": "все текстовые и комбинаторные объявления кампании, кроме архивных"},
             "adgroup_row_ids": {**_IDS, "description": "все такие объявления этих групп одной кампании"},
             "ad_row_ids": {**_IDS, "description": "только эти объявления одной кампании"},
             **_EXTRAS,
+            "clear": {
+                "type": "array",
+                "items": {"type": "string", "enum": list(_EXTRA_KINDS)},
+                "description": "убрать эти расширения у объявлений совсем — только по прямой просьбе маркетолога",
+            },
             **_REASON,
         },
         [],
@@ -11159,11 +11202,16 @@ def _write_skipped(reason: str, tool: str, args: dict) -> dict:
     return {"ok": False, "error": reason, "note": note}
 
 
-def _skip_open_actions(conn, chat_id: int, reason: str, *, by_message: bool = False) -> None:
+def _skip_open_actions(
+    conn, chat_id: int, reason: str, *, by_message: bool = False, message: str = ""
+) -> dict[int, dict]:
     """Незакрытые действия закрываются ответом инструмента — иначе история для модели некорректна.
 
-    by_message — пользователь написал сообщение: вопросы и план закрываются им, а не «пропуском».
+    by_message — пользователь написал сообщение (message): вопросы и план закрываются им, а не «пропуском».
     Отложенные не трогаем: модель на них уже получила ответ, они ждут решения в карточке.
+    Вопрос о ref, на который сообщение отвечает (названо одно из двух значений), закрывается выбором —
+    иначе повтор действия снова спросит то же. → выбор для кампаний из Директа: сохранить _save_link_choices
+    после транзакции.
     """
     ask_reason = "Ответ — в сообщении ниже" if by_message else reason
     rows = conn.execute(
@@ -11171,12 +11219,27 @@ def _skip_open_actions(conn, chat_id: int, reason: str, *, by_message: bool = Fa
         UPDATE ai_actions SET status = 'rejected', decided_at = NOW(),
                error = CASE WHEN tool = ANY(%s) THEN %s ELSE %s END
         WHERE chat_id = %s AND status IN ('pending', 'approved') AND detached_at IS NULL
-        RETURNING tool_call_id, tool, args
+        RETURNING id, tool_call_id, tool, args
         """,
         (list(ASK_TOOLS), ask_reason, reason, chat_id),
     ).fetchall()
+    saved: dict[int, dict] = {}
     for r in rows:
-        if _link_choice_of(r):
+        link = _link_choice_of(r)
+        picks = _link_picks(link, [], message) if link and by_message else {}
+        if picks:
+            decided, build, chosen = _link_decision(link, picks)
+            saved.update(chosen)
+            shown = _link_answers(link, (r.get("args") or {}).get("questions") or [], [], picks)
+            result = {"answers": shown, "remembered": [], "comment": _para(message, 2000), "link_choice": build}
+            conn.execute(
+                "UPDATE ai_actions SET status = 'done', error = '', result = %s WHERE id = %s",
+                (Jsonb({**result, "by_message": True}), r["id"]),
+            )
+            payload = {
+                "ok": True, "executed": False, "decided": decided, "answered_by_message": True, "note": _LINK_RETRY
+            }
+        elif link:
             payload = _LINK_SKIPPED_BY_MESSAGE if by_message else {"ok": False, "error": reason}
         elif by_message and r["tool"] in ASK_TOOLS:
             payload = _ASK_SKIPPED[r["tool"]]
@@ -11192,6 +11255,7 @@ def _skip_open_actions(conn, chat_id: int, reason: str, *, by_message: bool = Fa
             tool_call_id=r["tool_call_id"],
             tool_name=_reply_tool(r),
         )
+    return saved
 
 
 _DETACHED_ANSWER = {
@@ -11543,7 +11607,9 @@ def post_message(
             raise YandexError("ai-vision", ai.NO_VISION)
         if pending == "keep":
             _detach_open_writes(conn, chat_id)
-        _skip_open_actions(conn, chat_id, "Пропущено: пользователь написал новое сообщение", by_message=True)
+        saved = _skip_open_actions(
+            conn, chat_id, "Пропущено: пользователь написал новое сообщение", by_message=True, message=text
+        )
         page = _clean_context(context)
         meta = {"context": page} if page else {}
         if images:
@@ -11562,6 +11628,7 @@ def post_message(
             """,
             ((text.splitlines()[0] if text else "Картинка")[:80], chat_id),
         )
+    _save_link_choices(user_id, saved)  # до хода ИИ: повтор действия должен увидеть выбор
     job = _submit(user_id, chat_id, f"m{message['id']}")
     return {"message": _message_out(message), "job": public_job(job)}
 
@@ -12159,6 +12226,9 @@ def decide_action(
         row = conn.execute("SELECT * FROM ai_actions WHERE id = %s AND user_id = %s", (action_id, user_id)).fetchone()
     if row is None:
         raise YandexError("not-found")
+    link = _link_choice_of(row)
+    if link is not None:
+        return _decide_link_card(user_id, row, link, approve=approve, reason=reason, comment=comment)
     if row["tool"] in ASK_TOOLS:
         raise YandexError("args", "Ответьте в карточке вопросов, плана или таблицы")
     text = "" if approve or not (reason or comment) else decline_text(reason, comment)
@@ -12235,6 +12305,21 @@ def _pending_interactive(user_id: int, action_id: int, tool: str) -> dict:
         if _chat_out(_require_chat(conn, user_id, row["chat_id"]))["status"] == "running":
             raise YandexError("busy", "ИИ ещё отвечает — дождитесь ответа")
     return row
+
+
+def _decide_link_card(user_id: int, row: dict, link: dict, *, approve: bool, reason: str, comment: str) -> dict:
+    """Кнопки карточки действия под вопросом о ref (старая вкладка рисовала его карточкой действия).
+
+    «Выполнить» — ref как в ссылке ИИ; «Сделать иначе» — комментарий и есть ответ (ref из него понимаем, если
+    назван один из двух); «Отклонить» без слов — пропуск: ref остаётся прежним.
+    """
+    if approve:
+        answers = [{"n": item["n"], "selected": [item["use"]]} for item in link.get("items") or []]
+        return answer_questions(user_id, int(row["id"]), answers=answers)
+    text = _para(comment, 2000) or (decline_text(reason) if reason else "")
+    if not text:
+        return answer_questions(user_id, int(row["id"]), skip=True)
+    return answer_questions(user_id, int(row["id"]), answers=[], comment=text)
 
 
 def _link_choice_of(row: dict) -> dict | None:
@@ -12366,7 +12451,9 @@ def answer_questions(user_id: int, action_id: int, *, answers=None, comment: str
         out, _facts = _compose_answers(payload.get("questions") or [], answers)
         if not comment and not any("answer" in a for a in out):
             raise YandexError("args", "Выберите вариант или напишите комментарий")
-        decided, build, saved = _link_decision(link, _link_picks(link, out))
+        picks = _link_picks(link, out, comment)
+        decided, build, saved = _link_decision(link, picks)
+        out = _link_answers(link, payload.get("questions") or [], out, picks)
         result = {"answers": out, "remembered": [], "comment": comment, "link_choice": build}
         reply = {"ok": True, "executed": False, "decided": decided, "answers": out, "comment": comment, "note": _LINK_RETRY}
         updated, left = _close_interactive(user_id, row, status="done", result=result, error="", reply=reply)
@@ -12466,6 +12553,29 @@ def _numbers(values, allowed: list[int]) -> list[int]:
 
 _ITEM_PREFIX = {"negative": "минус-фраза", "title": "заголовок", "text": "текст"}
 _EDITED_NOTE = "Маркетолог сам поправил эти строки на доске — бери их в таком виде"
+# Таблица согласована вне сборки новой кампании (правки готовой кампании): сама она в Директ ничего не пишет.
+# Без этой заметки модель шла к следующей таблице и не создавала согласованное (чат 97).
+_OUTSIDE_BUILD_NOTE = (
+    ". Это не сборка новой кампании: таблица сама ничего в Директ не записала. Запиши согласованное действиями "
+    "по готовой кампании — новые объявления create_text_ad (по одному на объявление, href — ссылка маркетолога), "
+    "правки update_text_ads, быстрые ссылки и уточнения set_ads_extras; следующую таблицу — только если "
+    "согласовать нужно ещё что-то"
+)
+
+
+def _outside_build(user_id: int, row: dict) -> bool:
+    """В чате не идёт сборка новой кампании (её нет или черновик уже создан) — строки таблицы надо записать
+    действиями по готовой кампании."""
+    if row.get("workspace_id") is None:
+        return True
+    try:
+        ctx = Context(user_id, row["workspace_id"])
+        ctx.chat_id = row["chat_id"]
+        build, _created = _chat_build(ctx)
+    except Exception:  # заметка — подсказка модели: без неё решение по таблице всё равно уходит
+        log.warning("Сборка чата %s для заметки к таблице не прочитана", row["chat_id"], exc_info=True)
+        return False
+    return not _build_open(build)
 
 
 def _edited_rows(rows: list[dict]) -> list[str]:
@@ -12588,6 +12698,8 @@ def decide_items(
             "снятые галочкой не используй и не предлагай снова без новой причины. Следующий этап — новой "
             "таблицей propose_items",
         }
+        if _outside_build(user_id, row):
+            reply["note"] = reply["note"].rsplit(". Следующий этап", 1)[0] + _OUTSIDE_BUILD_NOTE
         if removed:
             reply["removed"] = _items_brief(removed)
         edited = _edited_rows(table)
@@ -13411,11 +13523,37 @@ def _link_guard(ctx: Context, name: str, args: dict) -> tuple[dict, dict | None]
     return args, None
 
 
-def _link_picks(link: dict, answers: list[dict]) -> dict[int, str]:
+def _names_value(text: str, value) -> bool:
+    """В тексте названо значение целиком: «ref=X27d» или «ставь X27d», но не кусок другого слова."""
+    value = str(value or "").strip()
+    return bool(value) and re.search(rf"(?<![\w-]){re.escape(value)}(?![\w-])", text or "", re.IGNORECASE) is not None
+
+
+def _link_pick_text(text: str, item: dict) -> str | None:
+    """Ref своими словами: в тексте названо только одно из двух значений → "use" или "keep"."""
+    use, keep = _names_value(text, item["value"]), _names_value(text, item["current"])
+    return None if use == keep else "use" if use else "keep"
+
+
+def _link_answers(link: dict, questions: list[dict], answers: list[dict], picks: dict[int, str]) -> list[dict]:
+    """Ответы карточки выбора ref для показа: ref, понятый из своих слов или из сообщения, — выбранным вариантом,
+    а не «без ответа» (маркетолог решил бы, что выбор не принят)."""
+    labels = {int(item["n"]): item for item in link.get("items") or []}
+    out: list[dict] = []
+    for index, question in enumerate(questions):
+        entry = answers[index] if index < len(answers) else {"question": question["question"], "skipped": True}
+        n = index + 1  # как в _link_picks: вопрос n — пункт n карточки
+        if "answer" not in entry and n in picks and n in labels:
+            entry = {"question": question["question"], "answer": labels[n][picks[n]]}
+        out.append(entry)
+    return out
+
+
+def _link_picks(link: dict, answers: list[dict], comment: str = "") -> dict[int, str]:
     """Что выбрано в карточке выбора ref: {номер вопроса: "use" — как в ссылке, "keep" — как сейчас}.
 
-    Вариант могли не нажать, а написать значение своими словами («ставь Telegram») — понимаем и так,
-    если в ответе названо только одно из двух значений.
+    Вариант могли не нажать, а написать значение своими словами («ставь Telegram») в ответе или в
+    комментарии (сообщении в чате) — понимаем и так, если названо только одно из двух значений.
     """
     out: dict[int, str] = {}
     for item in link.get("items") or []:
@@ -13426,10 +13564,9 @@ def _link_picks(link: dict, answers: list[dict]) -> dict[int, str]:
         elif answer.startswith(item["keep"]):
             out[n] = "keep"
         else:
-            text = answer.lower()
-            use, keep = str(item["value"]).lower() in text, bool(item["current"]) and str(item["current"]).lower() in text
-            if use != keep:
-                out[n] = "use" if use else "keep"
+            pick = _link_pick_text(answer, item) or _link_pick_text(comment, item)
+            if pick:
+                out[n] = pick
     return out
 
 
@@ -13755,6 +13892,21 @@ def _empty_turn_text(ctx: Context, chat_id: int) -> tuple[str, list[str]]:
     return "Ответ получился пустым. Спросите ещё раз или уточните вопрос.", []
 
 
+# Модель закончила ход без единого слова (пусто или одни подсказки suggest_next) — так бывает после ответа
+# на вопросы и после нескольких чтений. Один раз просим дописать; не вышло — итог хода пишет сервис (_fill_empty_turn).
+EMPTY_TURN_NUDGE = (
+    "Служебно: ты закончил ход без текста — маркетолог не видит ответа. Напиши ему ответ по тому, что сделал и "
+    "посмотрел, или вызови нужный инструмент, если работа не закончена. Не извиняйся и не упоминай эту заметку."
+)
+
+
+def _turn_silent(chat_id: int) -> bool:
+    """В ходе ещё нет ни слова ИИ: без дописанного ответа маркетолог увидел бы только итог сервиса."""
+    with pool.connection() as conn:
+        rows = _turn_rows(conn, chat_id)
+    return not any(r["role"] == "assistant" and (r["content"] or "").strip() for r in rows)
+
+
 def _fill_empty_turn(ctx: Context, chat_id: int, model: str) -> None:
     text, followups = _empty_turn_text(ctx, chat_id)
     if not text:
@@ -13884,6 +14036,9 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
         system = {"role": "system", "content": _system_prompt(ctx)}
         tools = GENERAL_TOOLS if ctx.general else TOOLS
         guard = _LoopGuard()
+        nudge = False  # следующий запрос — повтор пустого ответа с просьбой дописать текст
+        nudged = False  # просьба уже была в этом ходе: второй раз не просим
+        held_followups: list[str] = []
         for n in range(MAX_STEPS):
             history = _history(chat_id, general=ctx.general, workspace_id=ctx.ws_id, images=vision)
             if not history or (history[-1]["role"] == "assistant" and not history[-1].get("tool_calls")):
@@ -13891,12 +14046,18 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
             step(n, "ИИ думает…")
             _touch(chat_id)
             # Сводка сборки — последним сообщением и только в запросе: в чат не пишется и от шага к шагу
-            # меняется, поэтому точка кэша Claude ставится перед ней (volatile_tail).
+            # меняется, поэтому точка кэша Claude ставится перед ней (volatile_tail). Просьба дописать
+            # пустой ответ — тоже только в запросе, перед сводкой.
             memory = _build_memory(ctx)
-            messages = [system, *history, *([{"role": "user", "content": memory}] if memory else [])]
+            tail = [
+                *([{"role": "user", "content": EMPTY_TURN_NUDGE}] if nudge else []),
+                *([{"role": "user", "content": memory}] if memory else []),
+            ]
+            nudge = False
+            messages = [system, *history, *tail]
             request = (ai.estimate_tokens(messages, tools), len(history))
             try:
-                reply = ai.complete({**cfg, "volatile_tail": 1 if memory else 0}, messages, tools)
+                reply = ai.complete({**cfg, "volatile_tail": len(tail)}, messages, tools)
             except YandexError as exc:
                 return _end_with_error(
                     chat_id, exc.message or "", request, code=exc.code, transient=getattr(exc, "transient", False)
@@ -13912,10 +14073,18 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
             followups = _followups(calls)
             calls = [c for c in calls if c["name"] not in SERVICE_TOOLS]
             if not calls and not (reply["content"] or "").strip():
-                # Одни подсказки без текста — к последнему ответу хода; пустое сообщение в ленту не пишем.
-                _attach_followups(chat_id, followups)
+                if not nudged and n + 1 < MAX_STEPS and _turn_silent(chat_id):
+                    # Пустое сообщение в ленту не пишем, а просим модель дописать ответ — один раз за ход.
+                    # Если текст в ходе уже есть, подсказки просто уходят к нему.
+                    nudge = nudged = True
+                    held_followups = followups or held_followups
+                    continue
+                # Одни подсказки без текста — к последнему ответу хода.
+                _attach_followups(chat_id, followups or held_followups)
                 _fill_empty_turn(ctx, chat_id, cfg["class_name"])
                 break
+            if not calls and not followups:
+                followups = held_followups  # подсказки из пустого ответа, если дописанный их не назвал
             with pool.connection() as conn:
                 message = _insert_message(
                     conn,

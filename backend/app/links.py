@@ -533,6 +533,7 @@ def workspace_link_issues(user_id: int, workspace_id: int, campaign_row_ids: lis
         "tracking": template_tracking(t),
         "campaigns": items,
         "reasons": _reasons(checked),
+        "checked": len(campaigns),
         "bad": len(items),
         "unknown": unknown,
     }

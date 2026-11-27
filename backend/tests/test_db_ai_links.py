@@ -304,3 +304,80 @@ def test_set_campaign_ref_replaces_ref_in_one_action(db, monkeypatch):
         links.set_campaign_params(user, s["search"], {"ref": "Vk"})
     assert "отклонено" in str(getattr(err.value, "message", err.value))
     assert _choice(db, s["search"])["own"] == {}
+
+
+def _network_ad(s, href):
+    return {"adgroup_row_id": s["network_group"], "title": "Окна в сети", "text": "Замер в день заказа", "href": href}
+
+
+def test_link_card_action_buttons_answer_the_question(db, monkeypatch):
+    """Открытая до обновления вкладка рисовала вопрос о ref карточкой действия, и её кнопки отвечали
+    «Ответьте в карточке вопросов» (чаты 95–97). Теперь они — ответ на вопрос."""
+    s = _links_seed(db)
+    user, chat = s["user"], s["chat"]
+    href = "https://shop.ru/?ref=Telegram"
+    _start(user, chat, "Сделай объявление", monkeypatch, _call("create_text_ad", _new_ad(s, href)))
+    card = _pending(user, chat, "ask_questions")
+    # «Выполнить» — ref как в ссылке ИИ.
+    answered = ai_agent.decide_action(user, card["id"], approve=True)
+    assert answered["action"]["status"] == "done"
+    assert _choice(db, s["search"]) == {"own": {"ref": "Telegram"}, "asked": {"ref": ["Telegram", "Yandex"]}}
+    _turn(user, chat, monkeypatch, _call("create_text_ad", _new_ad(s, href), "c2"))
+    assert _pending(user, chat, "create_text_ad")["args"]["href"] == href
+
+    # «Сделать иначе» с комментарием, где ref назван ссылкой целиком, — тоже выбор.
+    other = "https://shop.ru/?ref=X27dJxGSvlgT"
+    ai_agent.decide_action(user, _pending(user, chat, "create_text_ad")["id"], approve=False)
+    _turn(user, chat, monkeypatch, _call("create_text_ad", _network_ad(s, other), "c3"))
+    card = _pending(user, chat, "ask_questions")
+    answered = ai_agent.decide_action(user, card["id"], approve=False, comment=f"Выбираю эту REF: {other}")
+    assert _choice(db, s["network"])["own"] == {"ref": "X27dJxGSvlgT"}
+    # В карточке под вопросом — понятый вариант, а не «без ответа».
+    use = card["args"]["link_choice"]["items"][0]["use"]
+    assert answered["action"]["result"]["answers"] == [{"question": card["args"]["questions"][0]["question"], "answer": use}]
+    fake, _ = _turn(user, chat, monkeypatch, _call("create_text_ad", _network_ad(s, other), "c4"))
+    told = _reply(fake, 0)
+    assert told["comment"] == f"Выбираю эту REF: {other}"
+    assert told["decided"] == ["ref=X27dJxGSvlgT — закреплён за кампанией, ставь его во все её ссылки"]
+    assert _pending(user, chat, "create_text_ad")["args"]["href"] == other
+
+    # «Отклонить» без слов — пропуск: ref остаётся прежним, вопрос не повторяется.
+    ai_agent.decide_action(user, _pending(user, chat, "create_text_ad")["id"], approve=False)
+    with db.connection() as conn:
+        conn.execute("UPDATE direct_campaigns SET link_params = '{}'::jsonb WHERE id = %s", (s["search"],))
+    _turn(user, chat, monkeypatch, _call("create_text_ad", _new_ad(s, href), "c5"))
+    card = _pending(user, chat, "ask_questions")
+    skipped = ai_agent.decide_action(user, card["id"], approve=False)
+    assert skipped["action"]["status"] == "rejected" and skipped["action"]["error"] == "Пропущено"
+    assert _choice(db, s["search"]) == {"own": {}, "asked": {"ref": ["Telegram"]}}
+
+
+def test_ref_named_in_a_chat_message_is_the_answer(db, monkeypatch):
+    """Клиент написал ref в чат, а не в карточку: выбор записан, повтор действия идёт без нового вопроса.
+    Раньше карточка закрывалась без выбора и появлялась снова — по кругу."""
+    s = _links_seed(db)
+    user, chat = s["user"], s["chat"]
+    href = "https://shop.ru/?ref=X27dJxGSvlgT"
+    _start(user, chat, "Сделай объявление", monkeypatch, _call("create_text_ad", _new_ad(s, href)))
+    card = _pending(user, chat, "ask_questions")
+
+    fake, out = _start(user, chat, f"Выбираю эту REF: {href}", monkeypatch, _call("create_text_ad", _new_ad(s, href), "c2"))
+    told = json.loads(fake.calls[0][-2]["content"])
+    assert told["ok"] is True and told["answered_by_message"] is True and told["executed"] is False
+    assert told["decided"] == ["ref=X27dJxGSvlgT — закреплён за кампанией, ставь его во все её ссылки"]
+    closed = next(a for a in ai_agent.get_chat(user, chat)["actions"] if a["id"] == card["id"])
+    assert closed["status"] == "done"
+    use = card["args"]["link_choice"]["items"][0]["use"]
+    assert closed["result"]["answers"] == [{"question": card["args"]["questions"][0]["question"], "answer": use}]
+    assert _choice(db, s["search"]) == {"own": {"ref": "X27dJxGSvlgT"}, "asked": {"ref": ["X27dJxGSvlgT", "Yandex"]}}
+    assert out["status"] == "waiting" and not _open(user, chat, "ask_questions")
+    assert _pending(user, chat, "create_text_ad")["args"]["href"] == href
+
+    # Шаблонный ref, названный в сообщении, — тоже ответ: ref остаётся прежним.
+    ai_agent.decide_action(user, _pending(user, chat, "create_text_ad")["id"], approve=False)
+    vk = "https://shop.ru/?ref=Vk"
+    _turn(user, chat, monkeypatch, _call("create_text_ad", _network_ad(s, vk), "c3"))
+    assert _open(user, chat, "ask_questions")
+    _start(user, chat, "оставь Yandex", monkeypatch, _call("create_text_ad", _network_ad(s, vk), "c4"))
+    assert _choice(db, s["network"]) == {"own": {}, "asked": {"ref": ["Vk"]}}
+    assert _pending(user, chat, "create_text_ad")["args"]["href"] == "https://shop.ru/?ref=Yandex"
