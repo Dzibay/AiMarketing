@@ -374,17 +374,22 @@ def create_text_ad(
     texts_n = clean_variants(texts or [text], MAX_TEXTS if responsive else 1, TEXT_LEN, "текстов")
     title2_n = "" if responsive else clean_title2(title2)
     href_n = _href(href)
-    # Шаблон ссылки сайта: тот же путь, ref и прочее из шаблона; utm — в параметрах кампании.
+    # Шаблон ссылки сайта — по умолчанию: чего в ссылке нет (ref, сам адрес), то из шаблона кампании; ref,
+    # указанный в ссылке, остаётся (его дал маркетолог — сборка или ИИ-агент проверили это до вызова); utm —
+    # в параметрах кампании. Раньше ref подменялся шаблонным молча.
     template = links.campaign_template(user_id, int(group["campaign_row_id"]))
+    ad_template = template
     if template:
-        href_n = links.normalize_href(href_n, template)
+        href_n = links.fill_href(href_n, template)
+        given = links.given_params(href_n, template)
+        ad_template = links.with_own(template, given) if given else template
     if not titles_n or not texts_n or not href_n:
         raise YandexError("empty")
     extras_n = ad_extras.clean_extras(extras, ad_type)
-    if template and extras_n.get("sitelinks"):
-        # Быстрые ссылки на тот же сайт — с тем же ref, что и ссылка объявления; чужие адреса не трогаем.
+    if ad_template and extras_n.get("sitelinks"):
+        # Быстрые ссылки на тот же сайт без ref — с тем же ref, что и ссылка объявления; чужие адреса не трогаем.
         extras_n["sitelinks"] = [
-            {**link, "href": links.normalize_href(link["href"], template)} if links.same_site(link["href"], template) else link
+            {**link, "href": links.fill_href(link["href"], ad_template)} if links.same_site(link["href"], ad_template) else link
             for link in extras_n["sitelinks"]
         ]
     token = get_connection_access_token(group["connection_id"], user_id)

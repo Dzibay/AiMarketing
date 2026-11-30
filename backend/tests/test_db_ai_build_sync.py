@@ -360,3 +360,39 @@ def test_more_ads_in_a_draft_group_get_the_build_extras(db, monkeypatch):
     _start(user, chat, "Что дальше?", monkeypatch, _text("Настройки."))
     written = [c for c in direct.calls if c[0] == "extras"]
     assert [c[1] for c in written] == [sorted([ad, more]), sorted([ad, more, third])]
+
+
+def test_board_ref_goes_to_direct_and_is_pinned(db, monkeypatch):
+    """Ref посадочной из брифа — выбор маркетолога: объявления уходят в Директ с ним, а не с ref шаблона
+    проекта (чаты 124 и 126 — ref молча менялся на шаблонный), и он закрепляется за кампанией."""
+    s = _seed(db)
+    user, chat = s["user"], s["chat"]
+    with db.connection() as conn:
+        conn.execute("UPDATE workspaces SET url_template = %s WHERE id = %s", ("https://shop.ru/?ref=Yandex&utm_source=yandex", s["ws"]))
+    direct = FakeDirect(db, s, monkeypatch)
+    create = direct.create_campaign
+
+    def create_in_project(user_id, **kw):
+        out = create(user_id, **kw)
+        with db.connection() as conn:
+            conn.execute(
+                "INSERT INTO workspace_campaigns (workspace_id, campaign_row_id, user_id) VALUES (%s, %s, %s)",
+                (s["ws"], direct.campaign, user_id),
+            )
+        return out
+
+    monkeypatch.setattr(actions, "create_campaign", create_in_project)
+    campaign = {**CAMPAIGN, "href": "https://shop.ru/okna?ref=Telegram&utm_source=tg"}
+    _start(user, chat, "Сделай кампанию на окна", monkeypatch, _wizard("goals", GOALS, campaign=campaign))
+    _approve(user, chat)
+    for stage, rows in (("analysis", [{"cells": ["Окна ПВХ", "12 000"]}]), ("keywords", KEYWORDS), ("ads", ADS)):
+        _turn(user, chat, monkeypatch, _wizard(stage, rows))
+        _approve(user, chat)
+    _turn(user, chat, monkeypatch, _text("Объявления записаны."))
+
+    # Метка — в параметры кампании, ref маркетолога — в адрес объявления.
+    [ad] = [c for c in direct.calls if c[0] == "ad"]
+    assert ad[2] == "https://shop.ru/okna?ref=Telegram"
+    with db.connection() as conn:
+        stored = conn.execute("SELECT link_params FROM direct_campaigns WHERE id = %s", (direct.campaign,)).fetchone()
+    assert stored["link_params"] == {"own": {"ref": "Telegram"}, "asked": {"ref": ["Telegram", "Yandex"]}}

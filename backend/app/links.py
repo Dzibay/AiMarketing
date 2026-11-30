@@ -201,6 +201,40 @@ def same_site(href: str | None, t: dict) -> bool:
     return parts is not None and _host(parts.hostname or "") == _host(t["host"])
 
 
+def given_params(href: str | None, t: dict) -> dict[str, str]:
+    """Значения параметров шаблона (ref и т. п.), указанные в ссылке на сайт шаблона: {параметр: значение}."""
+    if not same_site(href, t):
+        return {}
+    keys = {k for k, _ in t["ad_params"]}
+    out: dict[str, str] = {}
+    for key, value in _pairs(_split(href).query):
+        if key in keys and value:
+            out.setdefault(key, value)
+    return out
+
+
+def own_values(t: dict, params: dict[str, str]) -> dict[str, str | None]:
+    """Что записать в own кампании: значение как в шаблоне — None (параметр по шаблону)."""
+    wanted = dict(t["ad_params"])
+    return {k: None if k in wanted and _same(v, wanted[k]) else v for k, v in params.items()}
+
+
+def fill_href(href: str | None, t: dict) -> str:
+    """Ссылка, которую дали явно, с шаблоном по умолчанию.
+
+    Шаблон — только для того, чего в ссылке нет: пустая ссылка — ссылка шаблона, нет ref — ref шаблона; ref и
+    путь, указанные в ссылке, остаются как есть. utm-метки шаблона уходят в параметры кампании. Ссылка на
+    другой сайт остаётся как есть: её дали намеренно (проверку, что её дал маркетолог, делает ИИ-агент).
+    """
+    href = (href or "").strip()
+    if not href:
+        return template_href(t)
+    if not same_site(href, t):
+        return (href if "://" in href else "https://" + href)[:MAX_LEN]
+    given = given_params(href, t)
+    return normalize_href(href, with_own(t, given) if given else t)
+
+
 def foreign_params(href: str | None, t: dict) -> list[tuple[str, str, str]]:
     """Параметры ссылки, которыми распоряжается шаблон, но значение в ссылке своё:
     [(параметр, значение в ссылке, значение по шаблону)]. Чужой домен и пустые значения — не сюда."""
@@ -403,8 +437,8 @@ def _ws_template(user_id: int, workspace_id: int) -> dict | None:
         return None
 
 
-def campaign_template(user_id: int, campaign_row_id: int) -> dict | None:
-    """Шаблон сайта, к которому привязана кампания, с её своими параметрами ссылки; None — шаблона нет."""
+def _campaign_link_row(user_id: int, campaign_row_id: int) -> tuple[dict | None, dict]:
+    """(шаблон сайта кампании без её своих значений или None, её выбор link_params)."""
     with pool.connection() as conn:
         row = conn.execute(
             """
@@ -416,11 +450,43 @@ def campaign_template(user_id: int, campaign_row_id: int) -> dict | None:
             (campaign_row_id, user_id),
         ).fetchone()
     if row is None:
-        return None
+        return None, link_choice(None)
     try:
-        return with_own(parse_template(row["url_template"]), link_choice(row["link_params"])["own"])
+        t = parse_template(row["url_template"])
     except YandexError:
+        t = None
+    return t, link_choice(row["link_params"])
+
+
+def campaign_template(user_id: int, campaign_row_id: int) -> dict | None:
+    """Шаблон сайта, к которому привязана кампания, с её своими параметрами ссылки; None — шаблона нет."""
+    t, choice = _campaign_link_row(user_id, campaign_row_id)
+    return with_own(t, choice["own"])
+
+
+def pin_href_params(user_id: int, campaign_row_id: int, hrefs: list[str | None]) -> dict | None:
+    """Закрепляет за кампанией ref (и другие параметры шаблона) из ссылок, которые маркетолог согласовал сам
+    (посадочная в брифе сборки): дальше этот ref ставится в её объявления, а проверка ссылок считает его
+    правильным. Параметр закрепляется, только если во всех ссылках он один; значение как в шаблоне — вернуть
+    шаблонный. → что теперь хранится, None — ничего не изменилось."""
+    t, choice = _campaign_link_row(user_id, campaign_row_id)
+    if t is None:
         return None
+    values: dict[str, list[str]] = {}
+    for href in hrefs:
+        for key, value in given_params(href, t).items():
+            if not any(_same(value, v) for v in values.setdefault(key, [])):
+                values[key].append(value)
+    wanted = dict(t["ad_params"])
+    own = {
+        k: v
+        for k, v in own_values(t, {k: vs[0] for k, vs in values.items() if len(vs) == 1}).items()
+        if (choice["own"].get(k) or None) != v
+    }
+    if not own:
+        return None
+    asked = {k: [v, wanted[k]] for k, v in own.items() if v}
+    return save_link_choice(user_id, campaign_row_id, own=own, asked=asked)
 
 
 def adgroup_template(user_id: int, adgroup_row_id: int) -> dict | None:
@@ -698,32 +764,14 @@ def campaign_params_plan(user_id: int, campaign_row_id: int, params) -> dict:
     """Что станет с параметрами ссылки кампании: {own — что записать (None — как в шаблоне), template — шаблон
     кампании после замены, before — значения сейчас}. Меток (utm) здесь быть не может — они в параметрах кампании."""
     params = clean_params(params)
-    with pool.connection() as conn:
-        row = conn.execute(
-            """
-            SELECT w.url_template, c.link_params FROM workspace_campaigns wc
-            JOIN workspaces w ON w.id = wc.workspace_id
-            JOIN direct_campaigns c ON c.id = wc.campaign_row_id
-            WHERE wc.campaign_row_id = %s AND wc.user_id = %s
-            """,
-            (campaign_row_id, user_id),
-        ).fetchone()
-    t = None
-    if row is not None:
-        try:
-            t = parse_template(row["url_template"])
-        except YandexError:
-            t = None
+    t, choice = _campaign_link_row(user_id, campaign_row_id)
     if t is None:
         raise YandexError("url-template", "У сайта не задан шаблон ссылки — укажите его в настройках сайта")
-    choice = link_choice(row["link_params"])
-    wanted = dict(t["ad_params"])
     now = dict(with_own(t, choice["own"])["ad_params"])
-    own: dict[str, str | None] = {}
     for key, value in params.items():
         if _misplaced(key, t) or _is_tracking(key, value):
             raise YandexError("args", f"{key} — метка: она задаётся в параметрах кампании, а не в ссылке объявления")
-        own[key] = None if key in wanted and _same(value, wanted[key]) else value
+    own = own_values(t, params)
     after = merge_link_choice(choice, own=own)["own"]
     return {
         "own": own,

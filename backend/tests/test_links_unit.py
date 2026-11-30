@@ -202,6 +202,68 @@ def test_campaign_own_params(t):
     assert links.same_site("www.happ-connection.ru/x", t) and not links.same_site("https://other.ru/", t)
 
 
+def test_fill_href_keeps_the_given_link(t):
+    """Шаблон — по умолчанию: ref, путь и сайт из ссылки остаются, шаблон дописывает только недостающее.
+    Раньше ref маркетолога молча менялся на шаблонный (чаты 124 и 126)."""
+    assert links.fill_href("https://happ-connection.ru/?ref=CiYGaAwdeCMf", t) == "https://happ-connection.ru/?ref=CiYGaAwdeCMf"
+    assert links.fill_href("www.happ-connection.ru/tarify?ref=Tg&utm_source=x&x=1", t) == (
+        "https://happ-connection.ru/tarify?ref=Tg&x=1"
+    )
+    # Ref не указан — шаблонный; пустая ссылка — ссылка шаблона; ссылка на другой сайт — как дали.
+    assert links.fill_href("https://happ-connection.ru/tarify", t) == "https://happ-connection.ru/tarify?ref=Yandex"
+    assert links.fill_href("https://happ-connection.ru/?ref=", t) == "https://happ-connection.ru/?ref=Yandex"
+    assert links.fill_href("  ", t) == links.fill_href(None, t) == "https://happ-connection.ru/?ref=Yandex"
+    assert links.fill_href("https://t.me/happ?ref=Tg", t) == "https://t.me/happ?ref=Tg"
+    assert links.fill_href("t.me/happ", t) == "https://t.me/happ"
+
+    assert links.given_params("https://www.happ-connection.ru/a?x=1&ref=Tg&ref=B", t) == {"ref": "Tg"}
+    assert links.given_params("https://happ-connection.ru/?ref=", t) == {}
+    assert links.given_params("https://other.ru/?ref=Tg", t) == {}
+    # Значение как в шаблоне — параметр по шаблону (None), своё — своё.
+    assert links.own_values(t, {"ref": "Yandex", "partner": "tg"}) == {"ref": None, "partner": "tg"}
+    assert links.own_values(t, {"ref": "Tg"}) == {"ref": "Tg"}
+
+
+def test_ref_and_site_named_by_the_marketer_in_chat():
+    """Что маркетолог сам сказал о ссылке в чате: значение — только с именем параметра и с учётом регистра."""
+    from app import ai_agent
+
+    said = ai_agent._says_param
+    assert said("Все ссылки должны быть такими: https://happ-connection.com/?ref=CiYGaAwdeCMf", "ref", "CiYGaAwdeCMf")
+    assert said("ставь ref CiYGaAwdeCMf", "ref", "CiYGaAwdeCMf") and said("Реф: «Tg»", "ref", "Tg")
+    assert said("REF=Tg, пожалуйста", "ref", "Tg") and said("partner=tg", "partner", "tg")
+    assert not said("Сделай объявление в Telegram", "ref", "Telegram")
+    assert not said("ref=Tg2", "ref", "Tg") and not said("ref=tg", "ref", "Tg") and not said("href=Tg", "ref", "Tg")
+    assert not said("", "ref", "Tg") and not said("ref=Tg", "ref", "")
+
+    pick = ai_agent._chat_link_pick
+    # Решает самое новое сообщение (список — новые первыми), где назван один из двух ref.
+    assert pick(["ok", "ref=Tg", "ref=Yandex"], "ref", "Tg", "Yandex") == "use"
+    assert pick(["оставь ref=Yandex", "ref=Tg"], "ref", "Tg", "Yandex") == "keep"
+    assert pick(["ref=Tg, а не ref=Yandex"], "ref", "Tg", "Yandex") is None
+    assert pick(["Сделай объявление"], "ref", "Tg", "Yandex") is None and pick([], "ref", "Tg", "Yandex") is None
+
+    site = ai_agent._says_site
+    assert site(["Наш канал https://t.me/happ"], "https://t.me/happ?ref=x")
+    assert site(["ставь на www.Other.ru"], "other.ru/a") and site(["other.ru"], "https://www.other.ru/")
+    assert site(["Ставь на other.ru."], "https://other.ru/")
+    assert not site(["ставь на other.ru.com"], "https://other.ru/") and not site(["nother.ru"], "https://other.ru/")
+    assert not site(["shop.other.ru"], "https://other.ru/")
+    assert not site([], "https://t.me/happ") and not site(["localhost"], "http://localhost/")
+
+
+def test_junk_after_bulk_edits_is_dropped():
+    """Модель дописала «reason:» строкой в конец списка правок (чат 127) — весь вызов отклонялся."""
+    from app import ai_agent
+
+    item = {"ad_row_id": 1, "title": "Окна"}
+    assert ai_agent._normalize_call("update_text_ads", {"items": [item, "reason:", None]}) == {"items": [item]}
+    # Только мусор или длинная строка — оставляем как есть: ошибку покажет проверка аргументов.
+    assert ai_agent._normalize_call("update_text_ads", {"items": ["reason:"]}) == {"items": ["reason:"]}
+    long = "x" * 41
+    assert ai_agent._normalize_call("update_text_ads", {"items": [item, long]}) == {"items": [item, long]}
+
+
 @pytest.mark.parametrize(
     "params, text",
     [

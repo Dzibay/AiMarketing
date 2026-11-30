@@ -60,7 +60,8 @@ def test_own_ref_is_asked_once_and_kept_for_the_campaign(db, monkeypatch):
     s = _links_seed(db)
     user, chat = s["user"], s["chat"]
     href = "https://shop.ru/tarify?ref=Telegram&utm_source=tg"
-    _fake, out = _start(user, chat, f"Сделай объявление со ссылкой {href}", monkeypatch, _call("create_text_ad", _new_ad(s, href)))
+    # ref модель взяла не из слов маркетолога (их — в test_ref_named_in_chat_is_used_without_a_card).
+    _fake, out = _start(user, chat, "Сделай объявление со ссылкой на тарифы", monkeypatch, _call("create_text_ad", _new_ad(s, href)))
 
     # Вместо действия — вопрос: какой ref ставить. Само объявление ещё не предложено.
     assert out["status"] == "waiting" and not _open(user, chat, "create_text_ad")
@@ -186,7 +187,7 @@ def test_foreign_site_is_refused_not_replaced(db, monkeypatch):
     user, chat = s["user"], s["chat"]
     sitelinks = [{"title": "Мы в Telegram", "href": "https://t.me/shop"}, {"title": "Цены", "href": "https://shop.ru/ceny?ref=Yandex"}]
     fake, out = _start(
-        user, chat, "Сделай объявление на t.me", monkeypatch,
+        user, chat, "Сделай объявление", monkeypatch,
         _call("create_text_ad", _new_ad(s, "https://t.me/shop?ref=Telegram")),
         _call("update_text_ad", {"ad_row_id": s["search_ads"][0], "href": "https://other.ru/"}, "c2"),
         # Быстрая ссылка на другой сайт — можно: меняем только ссылки на сайт проекта.
@@ -417,3 +418,102 @@ def test_parallel_calls_with_the_same_ref_give_one_card(db, monkeypatch):
     assert len(waiting) == 2 and all(w["waiting_for_ref_choice"] and w["executed"] is False for w in waiting)
     assert out["status"] == "waiting" and not _open(user, chat, "ask_questions")
     assert [a["args"]["href"] for a in _open(user, chat, "create_text_ad")] == [href] * 3
+
+
+def test_ref_named_in_chat_is_used_without_a_card(db, monkeypatch):
+    """Маркетолог написал в чате, какой ref ставить (чаты 125 и 127): шаблон проекта — только по умолчанию,
+    его ref ставится без карточки выбора и закрепляется за кампанией. Раньше была карточка «какой ставить»."""
+    s = _links_seed(db)
+    user, chat = s["user"], s["chat"]
+    href = "https://shop.ru/tarify?ref=CiYGaAwdeCMf&utm_source=tg"
+    _fake, out = _start(
+        user, chat, "Все ссылки должны быть такими: https://shop.ru/?ref=CiYGaAwdeCMf", monkeypatch,
+        _call("create_text_ad", _new_ad(s, href)),
+    )
+    assert out["status"] == "waiting" and not _open(user, chat, "ask_questions")
+    assert _pending(user, chat, "create_text_ad")["args"]["href"] == "https://shop.ru/tarify?ref=CiYGaAwdeCMf"
+    assert _choice(db, s["search"]) == {"own": {"ref": "CiYGaAwdeCMf"}, "asked": {"ref": ["CiYGaAwdeCMf", "Yandex"]}}
+
+    # Шаблонный ref в следующей ссылке модели — не его выбор: ставится ref маркетолога, без вопроса.
+    ai_agent.decide_action(user, _pending(user, chat, "create_text_ad")["id"], approve=False)
+    edit = _call("update_text_ad", {"ad_row_id": s["search_ads"][0], "href": "https://shop.ru/?ref=Yandex"}, "c2")
+    _turn(user, chat, monkeypatch, edit)
+    assert _pending(user, chat, "update_text_ad")["args"]["href"] == "https://shop.ru/?ref=CiYGaAwdeCMf"
+    assert not _open(user, chat, "ask_questions")
+
+    # Велел поставить другой — ставим его, без отказа и без подмены.
+    ai_agent.decide_action(user, _pending(user, chat, "update_text_ad")["id"], approve=False)
+    edit = _call("update_text_ad", {"ad_row_id": s["search_ads"][0], "href": "https://shop.ru/?ref=Vk"}, "c3")
+    _start(user, chat, "В Поиске поставь ref=Vk", monkeypatch, edit)
+    assert _pending(user, chat, "update_text_ad")["args"]["href"] == "https://shop.ru/?ref=Vk"
+    assert not _open(user, chat, "ask_questions") and _choice(db, s["search"])["own"] == {"ref": "Vk"}
+
+
+def test_keep_template_ref_said_in_chat_and_later_decisions_win(db, monkeypatch):
+    s = _links_seed(db)
+    user, chat = s["user"], s["chat"]
+    # «Оставь шаблонный» — ref из ссылки модели не ставится и вопроса нет.
+    _start(user, chat, "Ссылки оставь с ref=Yandex", monkeypatch, _call("create_text_ad", _new_ad(s, "https://shop.ru/?ref=Telegram")))
+    assert _pending(user, chat, "create_text_ad")["args"]["href"] == "https://shop.ru/?ref=Yandex"
+    assert not _open(user, chat, "ask_questions") and _choice(db, s["search"]) == {}
+    ai_agent.decide_action(user, _pending(user, chat, "create_text_ad")["id"], approve=False)
+
+    _start(user, chat, "Нет, ставь ref=Telegram", monkeypatch, _call("create_text_ad", _new_ad(s, "https://shop.ru/?ref=Telegram"), "c2"))
+    assert _choice(db, s["search"])["own"] == {"ref": "Telegram"}
+    ai_agent.decide_action(user, _pending(user, chat, "create_text_ad")["id"], approve=False)
+
+    # Потом ref кампании сменили на Vk: прежнее «ставь ref=Telegram» его не перебивает.
+    def fix(user_id, campaign_row_id, *, journal=True):
+        return {"campaign_row_id": campaign_row_id, "name": "Поиск", "tracking_fixed": False, "groups_fixed": 0,
+                "ads_fixed": 2, "sitelinks_fixed": 0, "errors": [], "status": "ok", "undo_steps": []}
+
+    monkeypatch.setattr(links, "fix_campaign_links", fix)
+    swap = _call("set_campaign_ref", {"campaign_row_ids": [s["search"]], "value": "Vk", "reason": "просьба"}, "c3")
+    _start(user, chat, "Замени ref в Поиске на Vk", monkeypatch, swap)
+    ai_agent.decide_action(user, _pending(user, chat, "set_campaign_ref")["id"], approve=True)
+    _turn(user, chat, monkeypatch, _text("Заменил."))
+    assert _choice(db, s["search"])["own"] == {"ref": "Vk"}
+    _start(user, chat, "Сделай ещё объявление", monkeypatch, _call("create_text_ad", _new_ad(s, "https://shop.ru/?ref=Telegram"), "c4"))
+    assert _pending(user, chat, "create_text_ad")["args"]["href"] == "https://shop.ru/?ref=Vk"
+    assert not _open(user, chat, "ask_questions") and _choice(db, s["search"])["own"] == {"ref": "Vk"}
+
+
+def test_ref_named_in_chat_goes_to_the_new_campaign(db, monkeypatch):
+    s = _links_seed(db)
+    user, chat = s["user"], s["chat"]
+    _build(db, s, monkeypatch, upto="settings")
+    spec = {"account_id": s["acc"], "spec": {"name": "Окна", "daily_budget_rub": 500, "negative_keywords": ["бесплатно"], "groups": [
+        {"name": "Окна ПВХ", "region_ids": [213], "keywords": ["купить окна пвх", "окна в рассрочку"],
+         "ad": {"titles": ["Окна от завода"], "texts": ["Замер в день заказа"], "href": "https://shop.ru/okna?ref=Telegram"}},
+    ]}}
+    _turn(user, chat, monkeypatch, _text("Настройки согласованы. Какую ссылку ставить?"))
+    _start(user, chat, "Ссылка для кампании — https://shop.ru/okna?ref=Telegram", monkeypatch, _call("create_campaign", spec, "create"))
+    assert not _open(user, chat, "ask_questions")
+    stored = _pending(user, chat, "create_campaign")["args"]["spec"]
+    assert stored["link_params"] == {"own": {"ref": "Telegram"}, "asked": {"ref": ["Telegram", "Yandex"]}}
+    assert stored["groups"][0]["ad"]["href"] == "https://shop.ru/okna?ref=Telegram"
+
+
+def test_foreign_site_given_by_the_marketer_is_used(db, monkeypatch):
+    """Ссылку на другой сайт, которую маркетолог дал сам, ставим как есть — раньше это был отказ."""
+    s = _links_seed(db)
+    user, chat = s["user"], s["chat"]
+    ad = _call("create_text_ad", _new_ad(s, "https://t.me/shop?start=ad"))
+    _start(user, chat, "Сделай объявление со ссылкой на наш канал t.me/shop", monkeypatch, ad)
+    assert _pending(user, chat, "create_text_ad")["args"]["href"] == "https://t.me/shop?start=ad"
+    assert not _open(user, chat, "ask_questions")
+
+
+def test_pin_href_params(db):
+    """Ref согласованных посадочных сборки закрепляется за кампанией, только если он во всех ссылках один."""
+    s = _links_seed(db)
+    user, cid = s["user"], s["search"]
+    assert links.pin_href_params(user, cid, ["https://shop.ru/a?ref=Tg", "https://shop.ru/b?ref=Vk"]) is None
+    assert links.pin_href_params(user, cid, ["https://t.me/x?ref=Tg", None, "https://shop.ru/b", "https://shop.ru/?ref=Yandex"]) is None
+    assert _choice(db, cid) == {}
+    hrefs = ["https://shop.ru/a?ref=Tg", "https://www.shop.ru/b?ref=Tg&utm_source=x", "https://shop.ru/c"]
+    assert links.pin_href_params(user, cid, hrefs) == {"own": {"ref": "Tg"}, "asked": {"ref": ["Tg", "Yandex"]}}
+    assert links.pin_href_params(user, cid, hrefs) is None  # уже закреплён
+    assert links.template_href(links.campaign_template(user, cid)) == "https://shop.ru/?ref=Tg"
+    # Шаблонный ref в ссылках — кампания снова по шаблону.
+    assert links.pin_href_params(user, cid, ["https://shop.ru/?ref=Yandex"]) == {"own": {}, "asked": {"ref": ["Tg", "Yandex"]}}

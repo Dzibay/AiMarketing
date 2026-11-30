@@ -6971,16 +6971,19 @@ def _project_prompt(ctx: Context) -> str:
         "ask_questions, потом действие.",
         "- Ссылки: в настройках проекта задаётся шаблон ссылки сайта (адрес и ref — в объявлении, utm — в "
         "метках кампании). При разборе кампаний вызывай check_links; косяки (другой домен, нет ref, неверные или "
-        "задвоенные utm) показывай как проблему с предложением исправить — fix_links после согласия. Новые "
-        "кампании, копии и объявления сервис строит по шаблону сам.",
-        "- Ссылку маркетолога передавай как он её дал, слово в слово: ref и другие параметры сам не меняй, не "
-        "убирай и не подставляй шаблонные. Если ref в ней не тот, что в шаблоне проекта, сервис сам покажет "
-        "маркетологу карточку выбора и запомнит ответ за кампанией — ты получишь ответ «действие ещё не "
-        "выполнено»: повтори тот же вызов, адрес сервис поставит сам. У кампании может быть свой ref: check_links "
-        "считает правильным его, own_href в ответе — ссылка кампании с ним. Заменить ref во всей кампании — одно "
-        "действие set_campaign_ref (ссылки объявлений и быстрые ссылки, тексты не трогает): не правь объявления "
-        "по одному и не пересоздавай наборы быстрых ссылок. Ссылку на другой сайт в объявление проекта не ставь — "
-        "сервис её не примет: скажи об этом маркетологу.",
+        "задвоенные utm) показывай как проблему с предложением исправить — fix_links после согласия. Шаблон — "
+        "ссылка по умолчанию: где маркетолог ссылку не дал, новые кампании, копии и объявления сервис строит по "
+        "шаблону сам.",
+        "- Ссылка, которую маркетолог дал в чате, главнее шаблона. Передавай её как он её дал, слово в слово: ref, "
+        "путь и другие параметры сам не меняй, не убирай и не подставляй шаблонные. Ref, который он назвал сам "
+        "(«?ref=X» в адресе, «ref X»), сервис поставит без вопросов и закрепит за кампанией; ссылку на другой "
+        "сайт (t.me и т. п.) — тоже, если её адрес дал он. Не отказывай ему в его ссылке и не заменяй её "
+        "шаблонной. Карточку выбора сервис покажет, только если ref в ссылке не из его сообщений, — тогда ты "
+        "получишь ответ «действие ещё не выполнено»: повтори тот же вызов, адрес сервис поставит сам. У кампании "
+        "может быть свой ref: check_links считает правильным его, own_href в ответе — ссылка кампании с ним. "
+        "Заменить ref во всей кампании — одно действие set_campaign_ref (ссылки объявлений и быстрые ссылки, "
+        "тексты не трогает): не правь объявления по одному и не пересоздавай наборы быстрых ссылок. Ссылку на "
+        "другой сайт, которую маркетолог не давал, сам не ставь.",
         "- Провальную кампанию сначала разбери: get_signals, get_campaign_history, get_campaign_settings, "
         "get_search_queries. Затем предложи, что лучше: исправить на месте (минус-фразы, ставки, настройки, тексты "
         "— если ошибка одна и понятная, а история кампании ценна) или исправленные копии через "
@@ -13458,6 +13461,17 @@ def _normalize_call(name: str, args: dict) -> dict:
                 continue
             if isinstance(decoded, dict if kind == "object" else list):
                 args[key] = decoded
+    # Список правок, в конец которого модель дописала строку («reason:», чат 127), — без мусора: иначе весь
+    # вызов отклоняется, и правка не делается.
+    for key, value in list(args.items()) if name in ("update_text_ads", "create_campaign_variants") else []:
+        spec_items = (props.get(key) or {}).get("items") or {}
+        if (
+            isinstance(value, list)
+            and spec_items.get("type") == "object"
+            and any(isinstance(i, dict) for i in value)
+            and all(isinstance(i, dict) or i is None or (isinstance(i, str) and len(i) <= 40) for i in value)
+        ):
+            args[key] = [i for i in value if isinstance(i, dict)]
     if name in ("add_keywords", "add_campaign_negatives") and isinstance(args.get("phrases"), str):
         args["phrases"] = args["phrases"].splitlines()
     spec = args.get("spec")
@@ -13497,9 +13511,11 @@ def _show(ctx: Context, message_id: int, args: dict) -> dict:
 # --- Ref из ссылки маркетолога -------------------------------------------------------------------
 #
 # Шаблон проекта задаёт ref (ref=Yandex), а маркетолог может дать ссылку со своим (ref=Telegram). Молча
-# ставить шаблонный нельзя — это подмена его ссылки. Поэтому действие со ссылкой, где значение не то, что
-# у кампании, не выполняется, пока маркетолог не выберет в карточке, какое ставить. Выбор хранится в
-# кампании (direct_campaigns.link_params), а пока она собирается — в ответах на карточки этого чата.
+# ставить шаблонный нельзя — это подмена его ссылки: шаблон — только по умолчанию. Значение, которое
+# маркетолог сам назвал в чате, ставится сразу и закрепляется за кампанией. Если же значение в ссылке не то,
+# что у кампании, и не от него (модель взяла его не из его слов), действие не выполняется, пока маркетолог не
+# выберет в карточке, какое ставить. Выбор хранится в кампании (direct_campaigns.link_params), а пока она
+# собирается — в ответах на карточки этого чата.
 
 _LINK_TOOLS = ("create_campaign", "create_text_ad", "update_text_ad", "update_text_ads", "set_ads_extras")
 # Копии и эксперименты: ссылки у копии — как у исходной кампании, свой ref ставят уже ей.
@@ -13707,11 +13723,67 @@ def _new_link_questions(chat_id: int, card: dict) -> dict | None:
     return _link_card(link["tool"], [{k: items[n].get(k) for k in keys} for n in left])
 
 
+def _said_since_link_choice(ctx: Context) -> list[str]:
+    """Сообщения маркетолога в чате, новые первыми, после последнего решения о ref (ответа на карточку выбора
+    ref или set_campaign_ref): сказанное раньше это решение уже учло."""
+    if ctx.chat_id is None:
+        return []
+    with pool.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT content FROM ai_messages
+            WHERE chat_id = %s AND role = 'user' AND id > COALESCE((
+                SELECT MAX(message_id) FROM ai_actions
+                WHERE chat_id = %s AND status IN ('done', 'rejected')
+                  AND ((tool = 'ask_questions' AND args ? 'link_choice') OR tool = 'set_campaign_ref')
+            ), 0)
+            ORDER BY id DESC LIMIT 30
+            """,
+            (ctx.chat_id, ctx.chat_id),
+        ).fetchall()
+    return [str(r["content"] or "") for r in rows]
+
+
+def _says_param(text: str, param: str, value: str) -> bool:
+    """Маркетолог сам назвал значение параметра ссылки: «?ref=X» в адресе, «ref X», «реф: X». Значение — с учётом
+    регистра (ref — код); одно значение без имени параметра не в счёт: слово могло попасть случайно."""
+    if not text or not value:
+        return False
+    names = [re.escape(param)] + (["реф"] if param.lower() == "ref" else [])
+    pattern = rf"(?<![\w-])(?i:{'|'.join(names)})\s*[=:—–-]?\s*[«\"']?{re.escape(value)}(?![\w-])"
+    return re.search(pattern, text) is not None
+
+
+def _chat_link_pick(said: list[str], param: str, value: str, current: str) -> str | None:
+    """Какое значение параметра маркетолог сам велел ставить в чате: "use" — из ссылки, "keep" — нынешнее;
+    решает самое новое сообщение, где названо одно из двух. Оба в одном сообщении или ни одного — None (карточка)."""
+    for text in said:
+        use, keep = _says_param(text, param, value), _says_param(text, param, current)
+        if use or keep:
+            return None if use and keep else "use" if use else "keep"
+    return None
+
+
+def _says_site(said: list[str], href: str) -> bool:
+    """Адрес этого сайта маркетолог сам дал в чате (t.me/…, другой домен)."""
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(href if "://" in href else "https://" + href).hostname or "").lower().rstrip(".")
+    host = host[4:] if host.startswith("www.") else host
+    if "." not in host:
+        return False
+    # Сам домен (с www или без), а не его поддомен и не домен длиннее: other.ru ≠ shop.other.ru ≠ other.ru.com.
+    pattern = rf"(?<![\w.-])(?:www\.)?{re.escape(host)}(?![\w-]|\.\w)"
+    return any(re.search(pattern, text, re.IGNORECASE) for text in said)
+
+
 def _link_guard(ctx: Context, name: str, args: dict) -> tuple[dict, dict | None]:
     """Ссылки действия → (аргументы с адресами, которые уйдут в Директ; карточка выбора ref или None).
 
-    Ссылку объявления на чужой сайт сервис заменил бы главной страницей — вместо молчаливой замены модель
-    получает ошибку. Быстрые ссылки на другой сайт не трогаем.
+    Шаблон ссылки проекта — по умолчанию. Ref, который маркетолог сам назвал в чате («?ref=X», «ref X»),
+    ставится без карточки и закрепляется за кампанией; карточка — когда ref в ссылке не от него. Ссылку на
+    другой сайт ставим, если её адрес маркетолог дал в чате; иначе — ошибка модели (молча подставлять сайт
+    проекта нельзя). Быстрые ссылки на другой сайт не трогаем.
     """
     from app import actions, links
 
@@ -13738,6 +13810,23 @@ def _link_guard(ctx: Context, name: str, args: dict) -> tuple[dict, dict | None]
             choices[cid] = links.campaign_link_choice(ctx.user_id, cid) if cid else _build_link_choice(ctx)
         return choices[cid]
 
+    said: list[str] = []
+    said_read = False
+
+    def chat_said() -> list[str]:
+        nonlocal said, said_read
+        if not said_read:
+            said, said_read = _said_since_link_choice(ctx), True
+        return said
+
+    def pin(cid: int | None, param: str, value: str, current: str) -> None:
+        """Значение, которое маркетолог назвал в чате, — за кампанией (как его выбор в карточке)."""
+        own, asked = links.own_values(base, {param: value}), {param: [value, current]}
+        if cid:
+            choices[cid] = links.save_link_choice(ctx.user_id, cid, own=own, asked=asked)
+        else:
+            choices[cid] = links.merge_link_choice(choice_of(cid), own=own, asked=asked)
+
     found: list[dict] = []
     for campaign, slot, sitelink in slots:
         cid = int(campaign["id"]) if campaign else None
@@ -13745,16 +13834,24 @@ def _link_guard(ctx: Context, name: str, args: dict) -> tuple[dict, dict | None]
         t = links.with_own(base, choice["own"])
         href = slot["href"].strip()
         if not links.same_site(href, t):
-            if sitelink:
-                continue
+            if sitelink or _says_site(chat_said(), href):
+                continue  # ссылку на другой сайт дал сам маркетолог — ставим как есть
             raise YandexError(
                 "args",
-                f"Ссылка {href} ведёт не на сайт проекта ({base['host']}): в объявления проекта сервис ставит только "
-                "ссылки на его сайт. Скажи об этом маркетологу — такую ссылку он может поставить сам в Директе, "
-                "либо нужен шаблон ссылки с этим сайтом в настройках проекта.",
+                f"Ссылка {href} ведёт не на сайт проекта ({base['host']}), а маркетолог такого адреса в чате не "
+                "давал. По умолчанию в объявлениях — сайт проекта по шаблону: передай ссылку на него (или без "
+                "href). Если ссылка на другой сайт нужна — спроси маркетолога; когда он даст её адрес, сервис её "
+                "поставит.",
             )
         for param, value, current in links.foreign_params(href, t):
-            if value.lower() in (v.lower() for v in choice["asked"].get(param, [])):
+            pick = _chat_link_pick(chat_said(), param, value, current)
+            if pick == "use":
+                try:
+                    pin(cid, param, value, current)
+                    continue
+                except YandexError:
+                    pick = None
+            if pick == "keep" or value.lower() in (v.lower() for v in choice["asked"].get(param, [])):
                 continue
             if not any((f["campaign_row_id"], f["param"], f["value"].lower()) == (cid, param, value.lower()) for f in found):
                 found.append(
@@ -13767,7 +13864,7 @@ def _link_guard(ctx: Context, name: str, args: dict) -> tuple[dict, dict | None]
                         "own": param in choice["own"],
                     }
                 )
-        slot["href"] = links.normalize_href(href, t)
+        slot["href"] = links.normalize_href(href, links.with_own(base, choice_of(cid)["own"]))
     if found:
         return args, _link_card(name, found)
     if spec is not None:

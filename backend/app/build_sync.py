@@ -408,7 +408,18 @@ class _Writer:
         from app import ads, links
 
         mine = self.state.get("groups") or {}
-        template = links.campaign_template(self.user_id, self.state["campaign_row_id"])
+        cid = int(self.state["campaign_row_id"])
+        # Посадочную с доски маркетолог согласовал сам: её ref (не шаблонный) закрепляем за кампанией — так же,
+        # как его выбор в карточке ref. Только когда посадочные на доске поменялись: ref, который потом сменили
+        # в чате (set_campaign_ref), повторная синхронизация не откатывает.
+        hrefs = sorted({h for h in [self._href(g) for g in self.build["groups"]] if h})
+        if hrefs and self.state.get("link_hrefs") != hrefs:
+            try:
+                links.pin_href_params(self.user_id, cid, hrefs)
+                self.state["link_hrefs"] = hrefs
+            except YandexError as exc:
+                self.warn(f"ref посадочной не закреплён за кампанией: {exc.message or exc.code}")
+        template = links.campaign_template(self.user_id, cid)
         for group in self.build["groups"]:
             entry = mine.get(group["name"])
             titles, texts = _texts(group.get("titles")), _texts(group.get("texts"))
@@ -421,12 +432,14 @@ class _Writer:
             sig = {"titles": titles, "texts": texts, "href": href}
             if entry.get("ad") and entry.get("ad_sig") == sig:
                 continue
+            # Шаблон — только для того, чего в посадочной нет; её ref и путь остаются.
+            href_out = links.fill_href(href, template) if template else href
             try:
                 if entry.get("ad"):
-                    made = ads.update_text_ad(self.user_id, int(entry["ad"]), titles=titles, texts=texts, href=href)
+                    made = ads.update_text_ad(self.user_id, int(entry["ad"]), titles=titles, texts=texts, href=href_out)
                 else:
                     made = ads.create_text_ad(
-                        self.user_id, adgroup_row_id=int(entry["id"]), href=href, titles=titles, texts=texts
+                        self.user_id, adgroup_row_id=int(entry["id"]), href=href_out, titles=titles, texts=texts
                     )
                     entry["ad"] = int(made["id"])
                     entry["extras_sig"] = None
