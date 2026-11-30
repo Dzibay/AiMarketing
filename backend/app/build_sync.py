@@ -74,6 +74,35 @@ def _own(entry: dict) -> list[str]:
 # --- Состояние записанного -------------------------------------------------------------------------
 
 
+def _more_ads(user_id: int, groups: dict) -> dict[int, list[int]]:
+    """Другие объявления групп черновика (не архивные) — те, что добавили create_text_ad сверх объявления
+    с доски: {id группы: [id объявлений]}."""
+    ids = [int(g["id"]) for g in groups.values() if g.get("id") and g.get("ad")]
+    if not ids:
+        return {}
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT id, adgroup_row_id FROM direct_ads WHERE user_id = %s AND adgroup_row_id = ANY(%s) "
+            "AND COALESCE(state, '') <> 'ARCHIVED'",
+            (user_id, ids),
+        ).fetchall()
+    out: dict[int, list[int]] = {}
+    for row in rows:
+        out.setdefault(int(row["adgroup_row_id"]), []).append(int(row["id"]))
+    return out
+
+
+def ads_in_groups(user_id: int, state: dict) -> dict[str, int]:
+    """Сколько объявлений в каждой группе черновика (по локальной копии Директа): {название: N}."""
+    groups = (state or {}).get("groups") or {}
+    more = _more_ads(user_id, groups)
+    return {
+        name: len({int(g["ad"]), *more.get(int(g["id"]), [])})
+        for name, g in groups.items()
+        if g.get("id") and g.get("ad")
+    }
+
+
 def empty_state() -> dict:
     return {"campaign_row_id": None, "account_id": None, "applied": {}, "groups": {}, "negatives": None}
 
@@ -420,6 +449,7 @@ class _Writer:
             for s in _approved(self.build.get("sitelinks"))
         ]
         callouts = _texts(self.build.get("callouts"))
+        more = _more_ads(self.user_id, mine)
         for group in self.build["groups"]:
             entry = mine.get(group["name"])
             if entry is None or not entry.get("ad"):
@@ -431,11 +461,15 @@ class _Writer:
                 href = self._href(group)
                 extras["sitelinks"] = [{**s, "href": s["href"] or href} for s in sitelinks]
                 extras["callouts"] = callouts
-            if not extras or entry.get("extras_sig") == extras:
+            # Расширения сборки — всем объявлениям группы: и её объявлению с доски, и добавленным в черновик
+            # create_text_ad (ТЗ просит несколько объявлений в группе).
+            ad_ids = sorted({int(entry["ad"]), *more.get(int(entry["id"]), [])})
+            if not extras or (entry.get("extras_sig") == extras and (entry.get("extras_ads") or [int(entry["ad"])]) == ad_ids):
                 continue
             try:
-                ads.set_ads_extras(self.user_id, [int(entry["ad"])], extras)
+                ads.set_ads_extras(self.user_id, ad_ids, extras)
                 entry["extras_sig"] = extras
+                entry["extras_ads"] = ad_ids
                 self.mark("extras" if "sitelinks" in extras else "images")
             except YandexError as exc:
                 self.warn(f"«{group['name']}»: расширения не записаны: {exc.message or exc.code}")

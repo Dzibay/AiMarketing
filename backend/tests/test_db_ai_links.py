@@ -381,3 +381,39 @@ def test_ref_named_in_a_chat_message_is_the_answer(db, monkeypatch):
     _start(user, chat, "оставь Yandex", monkeypatch, _call("create_text_ad", _network_ad(s, vk), "c4"))
     assert _choice(db, s["network"]) == {"own": {}, "asked": {"ref": ["Vk"]}}
     assert _pending(user, chat, "create_text_ad")["args"]["href"] == "https://shop.ru/?ref=Yandex"
+
+
+def test_parallel_calls_with_the_same_ref_give_one_card(db, monkeypatch):
+    """19 объявлений одним шагом с чужим ref давали 19 одинаковых карточек выбора (чат 112). Теперь вопрос один,
+    остальные вызовы ждут того же ответа; другая кампания — свой вопрос."""
+    s = _links_seed(db)
+    user, chat = s["user"], s["chat"]
+    href = "https://shop.ru/?ref=Telegram"
+    step = {"content": "", "tool_calls": [
+        {"id": f"p{n}", "name": "create_text_ad", "arguments": json.dumps(_new_ad(s, href, title=f"Окна {n}"))}
+        for n in (1, 2, 3)
+    ] + [{"id": "p4", "name": "create_text_ad", "arguments": json.dumps(_network_ad(s, href))}]}
+    fake, out = _start(user, chat, "Сделай объявления", monkeypatch, step)
+    assert out["status"] == "waiting"
+    cards = _open(user, chat, "ask_questions")
+    assert sorted(q["question"] for c in cards for q in c["args"]["questions"]) == [
+        "В ссылке ref=Telegram, а в шаблоне проекта — ref=Yandex. Какой ставить в ссылках кампании «Поиск»?",
+        "В ссылке ref=Telegram, а в шаблоне проекта — ref=Yandex. Какой ставить в ссылках кампании «РСЯ»?",
+    ]
+    first = next(c for c in cards if "«Поиск»" in c["args"]["questions"][0]["question"])
+    assert first["tool_call_id"] == "p1"
+
+    # Один ответ на «Поиск» — и повтор всех вызовов даёт карточки объявлений, без новых вопросов.
+    ai_agent.answer_questions(user, first["id"], answers=[{"n": 1, "selected": [USE]}])
+    other = next(c for c in cards if c["id"] != first["id"])
+    ai_agent.answer_questions(user, other["id"], skip=True)
+    assert _choice(db, s["search"])["own"] == {"ref": "Telegram"}
+    retry = {"content": "", "tool_calls": [
+        {"id": f"r{n}", "name": "create_text_ad", "arguments": json.dumps(_new_ad(s, href, title=f"Окна {n}"))}
+        for n in (1, 2, 3)
+    ]}
+    fake, out = _turn(user, chat, monkeypatch, retry)
+    waiting = [json.loads(m["content"]) for m in fake.calls[0] if m["role"] == "tool" and m["tool_call_id"] in ("p2", "p3")]
+    assert len(waiting) == 2 and all(w["waiting_for_ref_choice"] and w["executed"] is False for w in waiting)
+    assert out["status"] == "waiting" and not _open(user, chat, "ask_questions")
+    assert [a["args"]["href"] for a in _open(user, chat, "create_text_ad")] == [href] * 3

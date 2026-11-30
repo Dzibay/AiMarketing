@@ -6698,8 +6698,11 @@ def _project_prompt(ctx: Context) -> str:
         "audience из согласованных строк. "
         "5) Заголовки и тексты — propose_items stage=ads: каждой группе до 7 заголовков (kind=title, до 56 "
         "знаков) и до 3 текстов (kind=text, до 81) под её фразы, section — группа. Одна строка — один заголовок или текст: не склеивай несколько через «;» "
-        "или «|», не пиши подписей вроде «Заголовок 1» — в первой ячейке сам текст. У группы новой кампании одно "
-        "объявление: section — точное название группы с доски, без «/ Объявление N». 6) Картинки — если маркетолог "
+        "или «|», не пиши подписей вроде «Заголовок 1» — в первой ячейке сам текст. На доске у группы одно "
+        "объявление: section — точное название группы с доски, без «/ Объявление N». Если ТЗ просит несколько "
+        "объявлений в группе (например, 3) — в таблице первое, а остальные сразу, как этот шаг согласован и "
+        "записан в черновик, — create_text_ad в группы черновика (adgroup_row_id из get_build), по вызову на "
+        "объявление; так и скажи маркетологу, не обещай без этого «потом». 6) Картинки — если маркетолог "
         f"ещё не сказал, откуда их брать, — ask_questions с key {IMAGE_SOURCE_KEY} (варианты подставит сервис, можно "
         "выбрать несколько). «Взять из "
         "других кампаний» — list_ad_images без campaign_row_id, затем propose_items "
@@ -8607,6 +8610,15 @@ def _build_memory(ctx: Context) -> str:
         lines += _requirements_memory(build)
         build["queue"], build["drift"], _snapshot = _direct_view(ctx.user_id, build)
         lines += _direct_memory(build)
+        state = build.get("direct_state") or {}
+        counts = build_sync.ads_in_groups(ctx.user_id, state) if state.get("groups") else {}
+        if counts:
+            shown = list(counts.items())[:BUILD_MEMORY_GROUPS]
+            more = f" и ещё групп {len(counts) - len(shown)}" if len(counts) > len(shown) else ""
+            lines.append(
+                "Объявлений в группах черновика: " + "; ".join(f"«{n}» — {c}" for n, c in shown) + more + ". "
+                + _MORE_ADS_NOTE
+            )
         # Пока доска ждёт общего согласования, на ней — всё предложенное; после него — только согласованное.
         pick = _on_board_items if held else _approved_items
         groups = []
@@ -8696,9 +8708,19 @@ def build_snapshot(ctx: Context, args: dict) -> dict:
     def facts(items) -> list[dict]:
         return [{k: i[k] for k in ("text", "value", "note") if i.get(k)} for i in pick(items)]
 
+    # Группы и объявления, уже записанные в черновик: по ним — create_text_ad (ещё объявление в группу).
+    state = build.get("direct_state") or {}
+    written = state.get("groups") or {}
+    counts = build_sync.ads_in_groups(ctx.user_id, state) if written else {}
     groups = []
     for g in build["groups"]:
         item: dict = {"name": g["name"]}
+        entry = written.get(g["name"]) or {}
+        if entry.get("id"):
+            item["adgroup_row_id"] = int(entry["id"])
+        if entry.get("ad"):
+            item["ad_row_id"] = int(entry["ad"])
+            item["ads_in_direct"] = counts.get(g["name"], 1)
         for key in ("keywords", "titles", "texts"):
             if texts(g[key]):
                 item[key] = texts(g[key])
@@ -8725,6 +8747,10 @@ def build_snapshot(ctx: Context, args: dict) -> dict:
     }
     if _build_open(build):
         body["next"] = _build_next(build)
+    if state.get("campaign_row_id"):
+        body["draft_campaign_row_id"] = int(state["campaign_row_id"])
+        if counts:
+            body["draft_note"] = _MORE_ADS_NOTE
     if build.get("requirements"):
         body["requirements"] = build["requirements"]
         unmet = _unmet_requirements(build)
@@ -8779,6 +8805,22 @@ def _approved_keys(items: list[dict] | None, kind: str = "") -> set[str]:
     return {_item_key(i["text"], kind) for i in _approved_items(items)}
 
 
+# На доске у группы одно объявление; ТЗ «3 объявления в группе» модель обещала и не делала (чаты 108, 110,
+# 114): остальные объявления — create_text_ad в группы черновика, когда шаг объявлений записан.
+_MORE_ADS_HINT = (
+    "Несколько объявлений в группе (ТЗ или просьба маркетолога) — так: в этой таблице по одному на группу, а "
+    "остальные, когда шаг согласован и записан в черновик, — create_text_ad в группы черновика (adgroup_row_id из "
+    "get_build), по вызову на объявление."
+)
+_MORE_ADS_NOTE = (
+    "В группе на доске одно объявление. Если ТЗ или маркетолог просят несколько объявлений в группе — остальные "
+    "добавляй create_text_ad в группы черновика: adgroup_row_id из get_build, href — как у объявления группы, по "
+    "вызову на объявление, заголовки и тексты — не те же, что у первого. Быстрые ссылки, уточнения и картинки "
+    "сборки сервис ставит всем объявлениям группы сам. Не говори, что больше одного объявления сделать нельзя, "
+    "и не обещай «потом» — добавляй сразу, как шаг объявлений записан."
+)
+
+
 def _check_ad_sections(build: dict, rows: list[dict], stage: str) -> None:
     """Объявления и картинки сборки — в группы, которые уже есть на доске; у группы одно объявление
     (до 7 заголовков и 3 текстов вместе с согласованными). Ошибка — что поправить модели."""
@@ -8790,7 +8832,7 @@ def _check_ad_sections(build: dict, rows: list[dict], stage: str) -> None:
             "args",
             f"Разделы {_preview([f'«{s}»' for s in suffixed], 4)}: у группы новой кампании одно объявление — до "
             f"{MAX_TITLES} заголовков и {MAX_TEXTS} текстов, Директ сам собирает из них сочетания. section — точное "
-            "название группы, без «/ Объявление N».",
+            f"название группы, без «/ Объявление N». {_MORE_ADS_HINT}",
         )
     names = {g["name"] for g in build["groups"]}
     if names:
@@ -8820,7 +8862,7 @@ def _check_ad_sections(build: dict, rows: list[dict], stage: str) -> None:
             "args",
             f"Больше, чем вмещает объявление: {_preview(over, 4)}. Вместе с согласованными на доске — не больше "
             f"{MAX_TITLES} заголовков и {MAX_TEXTS} текстов в группе. Лишние строки отметь checked: false (и "
-            "согласованные, которые заменяешь, — тоже с checked: false).",
+            f"согласованные, которые заменяешь, — тоже с checked: false). {_MORE_ADS_HINT}",
         )
 
 
@@ -13437,6 +13479,8 @@ def _link_card(name: str, found: list[dict]) -> dict:
             {
                 "n": n,
                 "campaign_row_id": f["campaign_row_id"],
+                "name": f["name"] or "",
+                "own": bool(f["own"]),
                 "param": param,
                 "value": value,
                 "current": current,
@@ -13451,6 +13495,44 @@ def _link_card(name: str, found: list[dict]) -> dict:
         "answered": [],
         "link_choice": {"tool": name, "items": items},
     }
+
+
+_LINK_ASKED_ALREADY = {
+    "ok": False,
+    "executed": False,
+    "waiting_for_ref_choice": True,
+    "note": "Не выполнено: тот же вопрос, какой ref ставить, уже в карточке выше — второй карточки нет. Дождись ответа "
+    "маркетолога на неё и повтори этот вызов: ref по его выбору сервис поставит сам.",
+}
+
+
+def _link_key(item: dict) -> tuple:
+    return (item.get("campaign_row_id"), item.get("param"), str(item.get("value") or "").lower())
+
+
+def _new_link_questions(chat_id: int, card: dict) -> dict | None:
+    """Карточка выбора ref без вопросов, которые уже ждут ответа в другой карточке чата; None — все уже заданы."""
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT args FROM ai_actions WHERE chat_id = %s AND tool = 'ask_questions' AND status = 'pending' "
+            "AND args ? 'link_choice'",
+            (chat_id,),
+        ).fetchall()
+    asked = {
+        _link_key(item)
+        for r in rows
+        for item in (((r["args"] or {}).get("link_choice") or {}).get("items") or [])
+        if isinstance(item, dict)
+    }
+    link = card["link_choice"]
+    items = link["items"]
+    left = [n for n, item in enumerate(items) if _link_key(item) not in asked]
+    if len(left) == len(items):
+        return card
+    if not left:
+        return None
+    keys = ("campaign_row_id", "name", "param", "value", "current", "own")
+    return _link_card(link["tool"], [{k: items[n].get(k) for k in keys} for n in left])
 
 
 def _link_guard(ctx: Context, name: str, args: dict) -> tuple[dict, dict | None]:
@@ -13737,6 +13819,11 @@ def _handle_call(ctx: Context, chat_id: int, message_id: int, call: dict) -> int
     except YandexError as exc:
         return reply({"ok": False, "error": _tool_error(exc, name)})
     if link_card is not None:
+        link_card = _new_link_questions(chat_id, link_card)
+        if link_card is None:
+            # Тот же вопрос уже в карточке этого хода: 19 параллельных объявлений давали 19 одинаковых карточек
+            # (чат 112). Этот вызов ждёт того же ответа.
+            return reply(_LINK_ASKED_ALREADY)
         # Вопрос занимает место действия: ответ маркетолога уйдёт модели результатом этого же вызова.
         with pool.connection() as conn:
             conn.execute(
@@ -13851,13 +13938,54 @@ def _fallback_followups(chat_id: int) -> None:
         )
 
 
+TURN_DONE_SHOWN = 3  # сколько выполненных действий назвать в итоге хода без текста
+TURN_DONE_CHARS = 120
+
+
+def _turn_done_text(conn, chat_id: int, rows: list[dict]) -> str:
+    """Что ход сделал в кабинете (выполненные и упавшие действия), — для итога хода без текста: без этого
+    маркетолог видел «посмотрел данные», хотя объявления и расширения уже созданы."""
+    if not rows:
+        return ""
+    actions = conn.execute(
+        """
+        SELECT summary, status FROM ai_actions
+        WHERE chat_id = %s AND message_id >= %s AND status IN ('done', 'error') AND tool <> ALL(%s)
+        ORDER BY id
+        """,
+        (chat_id, rows[0]["id"], [*ASK_TOOLS, "board_edit", build_sync.TOOL]),
+    ).fetchall()
+
+    def listed(items: list[dict]) -> str:
+        lines = []
+        for a in items[:TURN_DONE_SHOWN]:
+            summary = " ".join((a["summary"] or "").split()) or "действие"
+            if len(summary) > TURN_DONE_CHARS:
+                summary = summary[: TURN_DONE_CHARS - 1].rstrip() + "…"
+            lines.append(f"- {summary}")
+        if len(items) > TURN_DONE_SHOWN:
+            lines.append(f"- и ещё {len(items) - TURN_DONE_SHOWN}")
+        return "\n".join(lines)
+
+    done = [a for a in actions if a["status"] == "done"]
+    failed = [a for a in actions if a["status"] == "error"]
+    parts = []
+    if done:
+        parts.append(f"Сделано ({_count(len(done), 'действие', 'действия', 'действий')}):\n{listed(done)}")
+    if failed:
+        parts.append(f"Не получилось:\n{listed(failed)}")
+    return "\n\n".join(parts)
+
+
 def _empty_turn_text(ctx: Context, chat_id: int) -> tuple[str, list[str]]:
     """Ход кончился без единого слова (docs/board-plan.md, пункт 7): вместо тишины после «посмотрел…» — итог.
-    В сборке — какой шаг согласован и какой следующий; иначе — что ИИ смотрел. → (текст, подсказки) или ('', [])."""
+    Что сделано в кабинете; в сборке — какой шаг согласован и какой следующий; иначе — что ИИ смотрел.
+    → (текст, подсказки) или ('', [])."""
     with pool.connection() as conn:
         rows = _turn_rows(conn, chat_id)
-    if any(r["role"] == "assistant" and (r["content"] or "").strip() for r in rows):
-        return "", []
+        if any(r["role"] == "assistant" and (r["content"] or "").strip() for r in rows):
+            return "", []
+        did = _turn_done_text(conn, chat_id, rows)
     looked = sum(
         1 for r in rows if r["role"] == "assistant"
         for c in r.get("tool_calls") or [] if c.get("name") in READ_TOOLS
@@ -13880,9 +14008,11 @@ def _empty_turn_text(ctx: Context, chat_id: int) -> tuple[str, list[str]]:
             )
         if upcoming is None:
             parts.append("Все шаги пройдены — проверьте доску и отправьте черновик на модерацию.")
-            return " ".join(parts), []
+            return "\n\n".join(filter(None, [did, " ".join(parts)])), []
         parts.append(f"Следующий шаг — «{upcoming['label']}»: ИИ подготовит его по кнопке ниже.")
-        return " ".join(parts), [f"Подготовь шаг «{upcoming['label']}»"]
+        return "\n\n".join(filter(None, [did, " ".join(parts)])), [f"Подготовь шаг «{upcoming['label']}»"]
+    if did:
+        return f"{did}\n\nИтог ИИ не дописал — проверьте результат в карточках выше.", ["Подведи итог сделанного"]
     if looked:
         return (
             f"Посмотрел данные ({_count(looked, 'источник', 'источника', 'источников')}), "

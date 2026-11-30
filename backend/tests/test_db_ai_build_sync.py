@@ -302,3 +302,61 @@ def test_campaign_page_board_reads_direct(db, monkeypatch):
     assert board["groups"][0]["keywords"][0]["in_direct"] is True
     with pytest.raises(YandexError):
         ai_agent.campaign_board(user + 999, s["search"])
+
+
+def test_more_ads_in_a_draft_group_get_the_build_extras(db, monkeypatch):
+    """ТЗ просит несколько объявлений в группе (чаты 108–116): на доске одно, остальные — create_text_ad в группу
+    черновика. get_build называет группу и объявление по номерам строк, а расширения сборки получают все
+    объявления группы."""
+    s = _seed(db)
+    user, chat = s["user"], s["chat"]
+    direct = FakeDirect(db, s, monkeypatch)
+    _start(user, chat, "Сделай кампанию на окна", monkeypatch, _wizard("goals", GOALS, campaign=CAMPAIGN))
+    _approve(user, chat)
+    _turn(user, chat, monkeypatch, _wizard("keywords", KEYWORDS))
+    _approve(user, chat)
+    _turn(user, chat, monkeypatch, _wizard("ads", ADS))
+    _approve(user, chat)
+    fake, _ = _turn(user, chat, monkeypatch, _call("get_build", {}, "gb"), _text("Объявление записано."))
+    board_ad = direct.calls[-1]
+    assert board_ad[0] == "ad"
+    group = board_ad[1]
+    told = _reply(fake, 1)["build"]
+    [item] = told["groups"]
+    ad = item["ad_row_id"]
+    assert item["adgroup_row_id"] == group and item["ads_in_direct"] == 1
+    assert told["draft_campaign_row_id"] == direct.campaign and "create_text_ad" in told["draft_note"]
+
+    # Ещё объявление в группу черновика — как его создаёт create_text_ad.
+    with db.connection() as conn:
+        more = conn.execute(
+            "INSERT INTO direct_ads (user_id, account_id, adgroup_row_id, ad_id, state, title, text, href) "
+            "VALUES (%s, %s, %s, 5551, 'OFF', 'Окна в рассрочку', 'Без переплат', 'https://shop.ru/okna') RETURNING id",
+            (user, s["acc"], group),
+        ).fetchone()["id"]
+    fake, _ = _start(user, chat, "Сколько объявлений?", monkeypatch, _call("get_build", {}, "gb2"), _text("Два."))
+    assert _reply(fake, 1)["build"]["groups"][0]["ads_in_direct"] == 2
+    assert "Объявлений в группах черновика: «Окна ПВХ» — 2" in fake.notes[0]
+
+    extras = [
+        {"section": "Быстрые ссылки", "cells": ["Цены", "https://shop.ru/price", "Прайс на окна"]},
+        {"cells": ["Уточнения", "Гарантия 5 лет"]},
+    ]
+    _start(user, chat, "Дальше", monkeypatch, _wizard("extras", extras))
+    _approve(user, chat)
+    _turn(user, chat, monkeypatch, _text("Расширения записаны."))
+    written = [c for c in direct.calls if c[0] == "extras"]
+    assert [c[1] for c in written] == [sorted([ad, more])]
+    assert written[0][2]["callouts"] == ["Гарантия 5 лет"]
+
+    # Объявление, добавленное после расширений, получает их следующим ходом; без новых объявлений — тишина.
+    with db.connection() as conn:
+        third = conn.execute(
+            "INSERT INTO direct_ads (user_id, account_id, adgroup_row_id, ad_id, state) VALUES (%s, %s, %s, 5552, 'OFF') "
+            "RETURNING id",
+            (user, s["acc"], group),
+        ).fetchone()["id"]
+    _start(user, chat, "Добавил третье", monkeypatch, _text("Вижу."))
+    _start(user, chat, "Что дальше?", monkeypatch, _text("Настройки."))
+    written = [c for c in direct.calls if c[0] == "extras"]
+    assert [c[1] for c in written] == [sorted([ad, more]), sorted([ad, more, third])]
