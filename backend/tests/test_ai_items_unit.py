@@ -753,3 +753,111 @@ def test_stream_errors_are_readable(monkeypatch):
     with pytest.raises(YandexError) as err:
         ai.complete(STREAM_CFG, [{"role": "user", "content": "x"}])
     assert err.value.code == "ai-error" and "model overloaded" in err.value.message
+
+
+# --- Чаты 108–122: цели брифа, фразы с «;», быстрые ссылки, кампания без номера --------------------
+
+GOALS = [{"goal_id": 599, "name": "Оплата параметр"}, {"goal_id": 700, "name": "Заявка"}]
+
+
+def test_resolve_goals_lifts_priority_goals_and_names():
+    """Ключевые цели внутри strategy и название цели вместо id (чаты 110, 121, 122) → как ждёт сервис."""
+    ctx = FakeContext({"goals": GOALS})
+    camp = ai_agent._resolve_goals(ctx, {"name": "X", "strategy": {
+        "search": "PAY_FOR_CONVERSION_MULTIPLE_GOALS", "goal_id": 0, "goal_name": "«Оплата параметр»",
+        "priority_goals": [{"goal_id": 0, "name": "заявка", "value_rub": 100}, {"goal_id": 599, "value_rub": 200}],
+    }})
+    assert camp["strategy"] == {"search": "PAY_FOR_CONVERSION_MULTIPLE_GOALS", "goal_id": 599}
+    assert camp["priority_goals"] == [
+        {"goal_id": 700, "name": "заявка", "value_rub": 100}, {"goal_id": 599, "value_rub": 200},
+    ]
+    # Ключевые цели кампании не заменяются теми, что внутри strategy; неизвестное название — как было.
+    camp = ai_agent._resolve_goals(ctx, {"priority_goals": [{"goal_id": "Покупка"}], "strategy": {
+        "priority_goals": [{"goal_id": 599}],
+    }})
+    assert camp == {"priority_goals": [{"goal_id": "Покупка"}], "strategy": {}}
+
+
+def test_brief_goal_errors_list_project_goals():
+    ctx = FakeContext({"goals": GOALS})
+    with pytest.raises(YandexError) as err:
+        ai_agent._brief_campaign(ctx, {"priority_goals": [{"goal_id": 0, "value_rub": 100}]}, loose=True)
+    assert "нет goal_id" in err.value.message and "599 «Оплата параметр»" in err.value.message
+    with pytest.raises(YandexError) as err:
+        ai_agent._brief_campaign(ctx, {"strategy": {"search": "PAY_FOR_CONVERSION_MULTIPLE_GOALS", "weekly_budget_rub": 8000},
+                                       "priority_goals": [{"goal_id": "Оплата параметр", "value_rub": 100}]}, loose=True)
+    assert "от 2 ключевых целей" in err.value.message and "700 «Заявка»" in err.value.message
+    # Название вместо id проходит.
+    out = ai_agent._brief_campaign(ctx, {"priority_goals": [{"goal_name": "Заявка", "value_rub": 100}]}, loose=True)
+    assert out["priority_goals"] == [{"goal_id": 700, "value_rub": 100.0}]
+    assert "нет целей Метрики" in ai_agent._goals_hint(FakeContext())
+
+
+def test_create_campaign_args_get_goal_ids():
+    ctx = FakeContext({"goals": GOALS})
+    args = ai_agent._ARG_EXPANDERS["create_campaign"](ctx, {"account_id": 3, "spec": {
+        "strategy": {"search": "WB_MAXIMUM_CONVERSION_RATE", "goal": "Заявка", "weekly_budget_rub": 8000},
+    }})
+    assert args["spec"]["strategy"] == {"search": "WB_MAXIMUM_CONVERSION_RATE", "weekly_budget_rub": 8000, "goal_id": 700}
+
+
+def test_keywords_table_splits_glued_phrases_and_drops_group_labels():
+    """Чаты 114 и 119: «Группа: …» строкой и «скачать; загрузить» в одной ячейке Директ не принял."""
+    out = ai_agent._q_items(FakeContext(), {"stage": "keywords", "rows": [
+        {"kind": "other", "section": "HAPP", "cells": ["Группа: HAPP — бренд и официальный сайт", "—"]},
+        {"section": "HAPP", "cells": ["happ впн; happ vpn", "900"]},
+        {"kind": "negative", "section": "Минус-фразы", "cells": ["скачать; загрузить, установить; Windows", "—", "почему"]},
+    ]})
+    assert [(r["kind"], r["cells"][0]) for r in out["rows"]] == [
+        ("keyword", "happ впн"), ("keyword", "happ vpn"),
+        ("negative", "скачать"), ("negative", "загрузить"), ("negative", "установить"), ("negative", "Windows"),
+    ]
+    assert out["rows"][1]["cells"] == ["happ vpn", "900", ""] and out["rows"][5]["section"] == "Минус-фразы"
+    negatives = ai_agent._q_items(FakeContext(), {"stage": "negatives", "rows": ["бесплатно, торрент"]})
+    assert [r["cells"][0] for r in negatives["rows"]] == ["бесплатно", "торрент"]
+
+
+def test_keywords_table_refuses_what_direct_rejects():
+    with pytest.raises(YandexError) as err:
+        ai_agent._q_items(FakeContext(), {"stage": "keywords", "rows": [
+            {"section": "А", "cells": ["happ — официальный сайт"]}, {"section": "А", "cells": ["купить, недорого"]},
+        ]})
+    assert "«happ — официальный сайт» — знак «—»" in err.value.message
+    assert "«купить, недорого» — знак «,»" in err.value.message and "одна строка — одна фраза" in err.value.message
+
+
+def test_sitelink_href_and_description_in_one_cell():
+    """Чат 108: «https://… — описание» в ячейке адреса — Директ не записал быстрые ссылки."""
+    kind, links = ai_agent._extra_links("Быстрые ссылки", {"cells": [
+        "Подключение HAPP", "https://happ-connection.com/?ref=1tEc — Откройте кабинет и подключите подписку",
+    ]})
+    assert kind == "sitelink" and links == [{
+        "text": "Подключение HAPP", "href": "https://happ-connection.com/?ref=1tEc",
+        "description": "Откройте кабинет и подключите подписку",
+    }]
+    # Своё описание в отдельной ячейке важнее хвоста адреса.
+    _kind, links = ai_agent._extra_links("Быстрые ссылки", {"cells": ["Цена", "https://h.ru/a | хвост", "Описание"]})
+    assert links[0]["href"] == "https://h.ru/a" and links[0]["description"] == "Описание"
+    with pytest.raises(YandexError) as err:
+        ai_agent._q_items(FakeContext(), {"stage": "extras", "rows": [
+            {"kind": "extra", "section": "Быстрые ссылки", "cells": ["Цена", "https://h.ru/a", "О" * 61]},
+        ]})
+    assert "(61 > 60)" in err.value.message
+
+
+def test_board_text_problem_skips_narrow_chars():
+    assert ai_agent._board_text_problem("text", "Окна, двери, балконы. " * 3 + "Окна, двери, балконы!") == ""
+    assert "длиннее 56 знаков (58)" in ai_agent._board_text_problem("title", "а" * 56 + "!.")
+
+
+def test_campaign_row_id_from_one_item_list_or_only_campaign(monkeypatch):
+    assert ai_agent._int({"campaign_row_ids": [112189]}, "campaign_row_id") == 112189
+    with pytest.raises(YandexError) as err:
+        ai_agent._int({"campaign_row_ids": [1, 2]}, "campaign_row_id")
+    assert "list_campaigns" in err.value.message
+    monkeypatch.setattr(ai_agent, "workspace_campaign_row_ids", lambda user_id, ws_id: [42])
+    assert ai_agent._read_campaign_id(FakeContext(), {}) == 42
+    monkeypatch.setattr(ai_agent, "workspace_campaign_row_ids", lambda user_id, ws_id: [42, 43])
+    with pytest.raises(YandexError):
+        ai_agent._read_campaign_id(FakeContext(), {})
+    assert ai_agent._read_campaign_id(FakeContext(), {"campaign_row_id": "7"}) == 7

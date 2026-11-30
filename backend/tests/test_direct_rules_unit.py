@@ -345,3 +345,11 @@ def test_board_sitelink_without_href_is_bad():
     # Без галочки — не в счёт.
     build = _build([("Окна", ["купить окна"], [], [])], sitelinks=[_i("Отзывы", href="", checked=False)])
     assert _checks(build)["rules"]["state"] == "ok"
+
+
+def test_text_narrow_chars_are_not_counted():
+    """«Узкие» знаки !,.;:" в тексте Директ не считает (до 15 штук), в заголовке и расширениях — считает."""
+    text = ("Окна, двери, балконы. " * 4).strip()
+    assert len(text) == 87 and rules.text_problems(text, "text") == []
+    assert rules.text_problems(text[:58], "title") == ["длиннее 56 знаков (58)"]
+    assert rules.text_problems("а, " * 16, "text") == ['больше 15 узких знаков !,.;:"']

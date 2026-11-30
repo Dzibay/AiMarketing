@@ -52,6 +52,27 @@ TITLE2_LEN = 30
 TEXT_LEN = 81
 MAX_TITLES = 7
 MAX_TEXTS = 3
+# «Узкие» знаки: в тексте и заголовке 2 Директ их не считает — до 81 (30) знаков без них плюс до 15 узких;
+# в заголовке 1 считает все (ads.add, TextAdAdd и ResponsiveAdAdd). Сервис считал все знаки и отклонял тексты
+# на 82–85 знаков, которые Директ принимает (чаты 109, 110, 116, 119).
+NARROW_CHARS = frozenset('!,.;:"')
+MAX_NARROW = 15
+
+
+def direct_size(text: str, *, narrow: bool) -> int:
+    """Длина по правилам Директа; narrow — «узкие» знаки не считаются (текст, заголовок 2)."""
+    return sum(ch not in NARROW_CHARS for ch in text) if narrow else len(text)
+
+
+def length_problem(text: str, length: int, *, narrow: bool) -> str:
+    """Почему Директ не примет текст по длине («84 символов без «узких» !,.;:", в Директе до 81»); пусто — примет."""
+    size = direct_size(text, narrow=narrow)
+    if size > length:
+        how = ' без «узких» !,.;:"' if narrow else ""
+        return f"{size} символов{how}, в Директе до {length}"
+    if narrow and len(text) - size > MAX_NARROW:
+        return f'{len(text) - size} «узких» знаков !,.;:", в Директе до {MAX_NARROW}'
+    return ""
 # В AdGroupIds у ads.get не больше 1000 групп.
 GET_GROUPS = 1000
 
@@ -67,13 +88,15 @@ _RESULT_KEYS = {
 def clean_variants(values, limit: int, length: int, what: str = "вариантов") -> list[str]:
     """Варианты заголовков или текстов без пустых и повторов. Длиннее предела Директа или больше limit —
     ошибка, а не обрезка: оборванный посреди слова текст должен переписать человек или ИИ."""
+    narrow = length == TEXT_LEN  # у текстов «узкие» знаки не считаются, у заголовков — считаются
     out: list[str] = []
     for value in values or []:
         text = str(value or "").strip()
         if not text or text in out:
             continue
-        if len(text) > length:
-            raise YandexError("args", f"«{text}» — {len(text)} символов, в Директе до {length}: сократи")
+        problem = length_problem(text, length, narrow=narrow)
+        if problem:
+            raise YandexError("args", f"«{text}» — {problem}: сократи")
         out.append(text)
     if len(out) > limit:
         raise YandexError("args", f"{what.capitalize()} в объявлении — не больше {limit}, передано {len(out)}")
@@ -82,8 +105,9 @@ def clean_variants(values, limit: int, length: int, what: str = "вариант�
 
 def clean_title2(value) -> str:
     text = str(value or "").strip()
-    if len(text) > TITLE2_LEN:
-        raise YandexError("args", f"Заголовок 2 «{text}» — {len(text)} символов, в Директе до {TITLE2_LEN}: сократи")
+    problem = length_problem(text, TITLE2_LEN, narrow=True)
+    if problem:
+        raise YandexError("args", f"Заголовок 2 «{text}» — {problem}: сократи")
     return text
 
 

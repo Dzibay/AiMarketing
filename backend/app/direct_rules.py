@@ -13,7 +13,7 @@ from collections import defaultdict
 
 from app import query_cleaning
 from app.ad_extras import CALLOUT_LEN, SITELINK_DESC_LEN, SITELINK_TITLE_LEN
-from app.ads import TEXT_LEN, TITLE_LEN
+from app.ads import MAX_NARROW, TEXT_LEN, TITLE_LEN, direct_size, length_problem
 from app.negative_lists import MAX_WORD_CHARS, MAX_WORDS
 
 KEYWORD_LEN = 4096
@@ -160,8 +160,12 @@ def text_problems(text: str, kind: str) -> list[str]:
     text = str(text or "").strip()
     problems: list[str] = []
     limit = TEXT_LIMITS.get(kind)
-    if limit and len(text) > limit:
-        problems.append(f"длиннее {limit} знаков ({len(text)})")
+    narrow = kind == "text"  # у текста «узкие» знаки !,.;:" не считаются (их до 15)
+    size = direct_size(text, narrow=narrow)
+    if limit and size > limit:
+        problems.append(f"длиннее {limit} знаков ({size})")
+    elif limit and length_problem(text, limit, narrow=narrow):
+        problems.append(f"больше {MAX_NARROW} узких знаков !,.;:\"")
     word_limit = WORD_LEN.get(kind)
     if word_limit:
         long = next((w for w in re.findall(r"\w+", text) if len(w) > word_limit), None)

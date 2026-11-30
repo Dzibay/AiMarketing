@@ -328,7 +328,11 @@ def build_bidding_strategy(strategy: dict | None, ctype: str = "TEXT_CAMPAIGN") 
     if search == "HIGHEST_POSITION":
         network = network or "SERVING_OFF"
         if network != "SERVING_OFF":
-            raise YandexError("strategy", "При ручных ставках на поиске показов в сетях нет")
+            raise YandexError(
+                "strategy",
+                "При ручных ставках на поиске показов в сетях нет: network — SERVING_OFF, а для показов в сетях "
+                "на поиске нужна автостратегия",
+            )
         manual: dict = {"BiddingStrategyType": "HIGHEST_POSITION"}
         if unified and strategy.get("weekly_budget_rub") not in (None, "", 0, "0"):
             try:

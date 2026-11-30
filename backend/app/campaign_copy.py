@@ -112,6 +112,8 @@ FIELDS = {
     "Callout": ("Уточнение", 25, "text"),
 }
 _NARROW = re.compile(r"[.,!:;\"]")
+# «Узкие» знаки Директ не считает только в тексте и заголовке 2; в заголовке 1 и расширениях считает все.
+_NARROW_FIELDS = frozenset({"Title2", "Text", "Texts"})
 _AREA_AFTER = re.compile(r"\s+(?:обл|област|край|кра[ея]|регион)", re.IGNORECASE)
 KEYWORD_MAX_WORDS = 7
 KEYWORD_MAX_WORD = 35
@@ -428,7 +430,7 @@ def too_long(text: str, field_name: str) -> str:
         if any(len(w.strip('!+"[]')) > KEYWORD_MAX_WORD for w in words):
             return f"слово длиннее {KEYWORD_MAX_WORD} знаков"
         return ""
-    size = len(_NARROW.sub("", text)) if mode == "text" else len(text)
+    size = len(_NARROW.sub("", text)) if field_name in _NARROW_FIELDS else len(text)
     return f"длиннее {limit} знаков" if size > limit else ""
 
 

@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 
 from app import actions, direct_api, experiments, geo
-from app.ads import MAX_TEXTS, MAX_TITLES, TEXT_LEN, TITLE2_LEN, TITLE_LEN
+from app.ads import MAX_TEXTS, MAX_TITLES, TEXT_LEN, TITLE2_LEN, TITLE_LEN, length_problem
 from app.clock import today_msk
 from app.yandex import YandexError
 
@@ -58,7 +58,7 @@ def _strings(value, who: str, key: str, limit: int, length: int) -> list[str]:
         text = _text(item, 10_000)
         if not text or text in out:
             continue
-        if len(text) > length:
+        if length_problem(text, length, narrow=length == TEXT_LEN):
             raise YandexError("args", f"{who}: «{text[:40]}…» длиннее {length} символов — сократи")
         out.append(text)
     if len(out) > limit:
@@ -85,7 +85,7 @@ def _ads(raw, who: str) -> dict:
     titles = _strings(raw.get("titles") or raw.get("title"), who, "titles", limit, TITLE_LEN)
     texts = _strings(raw.get("texts") or raw.get("text"), who, "texts", MAX_TEXTS, TEXT_LEN)
     title2 = _text(raw.get("title2"), 1000)
-    if len(title2) > TITLE2_LEN:
+    if length_problem(title2, TITLE2_LEN, narrow=True):
         raise YandexError("args", f"{who}: title2 длиннее {TITLE2_LEN} символов — сократи")
     if mode == "add" and not (titles and texts):
         raise YandexError("args", f"{who}: для нового объявления (mode=add) нужны titles и texts")

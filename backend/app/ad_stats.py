@@ -292,7 +292,8 @@ def _clean_list(values, limit: int, length: int) -> list[str]:
     out: list[str] = []
     for value in values if isinstance(values, list) else [values]:
         text = re.sub(r"\s+", " ", str(value or "")).strip()
-        if not text or len(text) > length or any(len(w) > WORD_LEN for w in text.split()):
+        too_long = ads_mod.length_problem(text, length, narrow=length in (ads_mod.TEXT_LEN, ads_mod.TITLE2_LEN))
+        if not text or too_long or any(len(w) > WORD_LEN for w in text.split()):
             continue  # не обрезаем молча — оборванная фраза хуже, чем её отсутствие
         if text not in out:
             out.append(text)

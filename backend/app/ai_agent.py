@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 from app import ai, ai_attachments, ai_blocks, ai_feedback, ai_memory, audiences, build_sync, context_files, experiments, image_gen, plans
 from app import help as help_docs
 from app.actions import BULK_ACTIONS, SETTINGS_LABELS, campaign_options
+from app.ads import MAX_NARROW, direct_size, length_problem
 from app.brief import brief_filled, normalize_brief
 from app.clock import today_msk
 from app.db import pool
@@ -235,10 +236,26 @@ def _ids(args: dict, key: str) -> list[int]:
 
 
 def _int(args: dict, key: str) -> int:
+    value = args.get(key)
+    if value in (None, "") and key.endswith("_row_id"):
+        # campaign_row_ids: [112189] вместо campaign_row_id — тот же один номер.
+        many = args.get(f"{key}s")
+        if isinstance(many, list) and len(many) == 1:
+            value = many[0]
     try:
-        return int(args[key])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise YandexError("args", f"Укажите {key} (число)") from exc
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        hint = " — id строки из ответов инструментов (list_campaigns, get_campaign)" if key.endswith("_row_id") else ""
+        raise YandexError("args", f"Укажите {key} (число){hint}") from exc
+
+
+def _read_campaign_id(ctx: "Context", args: dict) -> int:
+    """Кампания инструмента чтения; без campaign_row_id — единственная кампания проекта, если она одна."""
+    if args.get("campaign_row_id") in (None, "") and not args.get("campaign_row_ids") and ctx.ws_id is not None:
+        ids = workspace_campaign_row_ids(ctx.user_id, ctx.ws_id)
+        if len(ids) == 1:
+            return int(ids[0])
+    return _int(args, "campaign_row_id")
 
 
 def _float(args: dict, key: str) -> float | None:
@@ -314,12 +331,86 @@ def _count(n: int, one: str, few: str, many: str) -> str:
 
 def _goal_names(ctx) -> dict[int, str]:
     out: dict[int, str] = {}
-    for goal in ctx.ws.get("goals") or []:
+    for goal in (ctx.ws or {}).get("goals") or []:
         try:
             out[int(goal["goal_id"])] = str(goal.get("name") or "")
         except (KeyError, TypeError, ValueError):
             continue
     return out
+
+
+GOALS_HINT_MAX = 12  # целей проекта в тексте ошибки: дальше «и ещё N»
+_GOAL_NAME_KEYS = ("goal_name", "goal", "name")
+
+
+def _goal_key(text) -> str:
+    return re.sub(r"\s+", " ", str(text or "").strip().strip("«»\"'").strip()).lower()
+
+
+def _goal_ref(ctx, value, *names):
+    """goal_id от ИИ: число как есть; название цели (вместо id или рядом с id 0) — id цели проекта с этим названием.
+    Не нашлась — значение как было: проверка стратегии скажет, чего не хватает, и перечислит цели (_goals_hint)."""
+    try:
+        if not isinstance(value, bool) and int(value) > 0:
+            return int(value)
+    except (TypeError, ValueError):
+        pass
+    by_name: dict[str, list[int]] = {}
+    for goal_id, name in _goal_names(ctx).items():
+        by_name.setdefault(_goal_key(name), []).append(goal_id)
+    for name in (value, *names):
+        found = by_name.get(_goal_key(name)) if isinstance(name, str) else None
+        if found and len(found) == 1:
+            return found[0]
+    return value
+
+
+def _resolve_goals(ctx, camp: dict) -> dict:
+    """Цели кампании от ИИ → как ждёт сервис. Ключевые цели внутри strategy — на уровень кампании (чаты 104, 110:
+    по 8 повторов «сейчас 0»), название цели вместо id или id 0 рядом с названием — id цели проекта (чаты 121, 122)."""
+    if not isinstance(camp, dict):
+        return camp
+    camp = dict(camp)
+    strategy = camp.get("strategy")
+    if isinstance(strategy, dict):
+        strategy = dict(strategy)
+        inner = strategy.pop("priority_goals", None)
+        if inner not in (None, "", []) and camp.get("priority_goals") in (None, "", []):
+            camp["priority_goals"] = inner
+        names = [strategy.pop(key) for key in ("goal_name", "goal") if key in strategy]
+        if "goal_id" in strategy or names:
+            strategy["goal_id"] = _goal_ref(ctx, strategy.get("goal_id"), *names)
+        camp["strategy"] = strategy
+    goals = camp.get("priority_goals")
+    if isinstance(goals, list):
+        camp["priority_goals"] = [
+            {**g, "goal_id": _goal_ref(ctx, g.get("goal_id"), *(g.get(k) for k in _GOAL_NAME_KEYS))}
+            if isinstance(g, dict) else g
+            for g in goals
+        ]
+    return camp
+
+
+def _goals_hint(ctx) -> str:
+    """Цели проекта с id — в ошибку про цели: ИИ ставил goal_id 0 и говорил клиенту, что id ему неизвестен (чат 121)."""
+    names = _goal_names(ctx)
+    if not names:
+        return "У проекта нет целей Метрики — стратегия без цели (WB_MAXIMUM_CLICKS, AVERAGE_CPC) или ручные ставки"
+    shown = list(names.items())[:GOALS_HINT_MAX]
+    listed = "; ".join(f"{goal_id} «{name}»" for goal_id, name in shown)
+    more = f" и ещё {len(names) - len(shown)}" if len(names) > len(shown) else ""
+    return (
+        f"Цели проекта (goal_id «название»): {listed}{more}. Цель стратегии — strategy.goal_id; ключевые цели — "
+        "campaign.priority_goals [{goal_id, value_rub}] на уровне кампании, не внутри strategy. Вместо id можно "
+        "название цели"
+    )
+
+
+def _with_goals_hint(ctx, exc: YandexError) -> YandexError:
+    text = exc.message or ""
+    if not any(word in text for word in ("Цель Метрики", "priority_goals", "goal_id")):
+        return exc
+    return YandexError(exc.code, f"{text.rstrip('. ')}. {_goals_hint(ctx)}")
 
 
 # --- Контекст проекта --------------------------------------------------------------------
@@ -598,7 +689,7 @@ def _t_campaign(ctx: Context, args: dict) -> dict:
     from app.direct_sync import get_campaign
     from app.keywords import list_keywords
 
-    cid = _int(args, "campaign_row_id")
+    cid = _read_campaign_id(ctx, args)
     ctx.campaign(cid)
     groups = list_adgroups(ctx.user_id, cid)
     if args.get("adgroup_row_ids"):
@@ -818,7 +909,7 @@ def _t_signals(ctx: Context, args: dict) -> dict:
 def _t_history(ctx: Context, args: dict) -> dict:
     from app.insights import campaign_history
 
-    cid = _int(args, "campaign_row_id")
+    cid = _read_campaign_id(ctx, args)
     ctx.campaign(cid)
     return campaign_history(ctx.user_id, ctx.ws_id, cid)
 
@@ -2167,8 +2258,11 @@ def _check_spec_money(ctx: Context, spec: dict) -> None:
     strategy = dict(raw or {})
     if ctx.ws.get("goal_id") and not strategy.get("goal_id"):
         strategy["goal_id"] = ctx.ws["goal_id"]
-    actions.build_bidding_strategy(strategy, str(spec.get("type") or "TEXT_CAMPAIGN").upper())
-    actions.check_multi_goals(strategy, actions._priority_goals(spec.get("priority_goals")))
+    try:
+        actions.build_bidding_strategy(strategy, str(spec.get("type") or "TEXT_CAMPAIGN").upper())
+        actions.check_multi_goals(strategy, actions._priority_goals(spec.get("priority_goals")))
+    except YandexError as exc:
+        raise _with_goals_hint(ctx, exc) from None
 
 
 def _brief_campaign(ctx: Context, raw, *, partial: bool = False, loose: bool = False) -> dict:
@@ -2181,6 +2275,7 @@ def _brief_campaign(ctx: Context, raw, *, partial: bool = False, loose: bool = F
 
     if not isinstance(raw, dict):
         raise YandexError("args", "campaign — объект {account_id, name, type, region_ids, strategy, href}")
+    raw = _resolve_goals(ctx, raw)
     out: dict = {}
     if not partial:
         accounts = [int(a["id"]) for a in ctx.ws.get("accounts") or []]
@@ -2208,10 +2303,13 @@ def _brief_campaign(ctx: Context, raw, *, partial: bool = False, loose: bool = F
     goals = raw.get("priority_goals")
     if goals not in (None, "", []):
         if not isinstance(goals, list):
-            raise YandexError("args", "campaign.priority_goals — список {goal_id, value_rub}")
-        parsed = actions._priority_goals(goals)
+            raise YandexError("args", f"campaign.priority_goals — список {{goal_id, value_rub}}. {_goals_hint(ctx)}")
+        try:
+            parsed = actions._priority_goals(goals)
+        except YandexError as exc:
+            raise _with_goals_hint(ctx, exc) from None
         if not parsed:
-            raise YandexError("args", "campaign.priority_goals — в списке нет целей с goal_id")
+            raise YandexError("args", f"campaign.priority_goals — ни у одной цели нет goal_id. {_goals_hint(ctx)}")
         out["priority_goals"] = [{"goal_id": g["GoalId"], "value_rub": g["Value"] / 1_000_000} for g in parsed]
     if raw.get("strategy") is not None:
         # Ключевые цели проверяются вместе со стратегией: без них стратегия по нескольким целям не пройдёт.
@@ -3455,7 +3553,20 @@ def _x_set_ads_extras(ctx: Context, args: dict) -> dict:
 
 
 # Действия, чьи аргументы сервис раскрывает ещё до карточки.
-_ARG_EXPANDERS = {"set_ads_extras": _extras_scope_args}
+def _goal_args(key: str):
+    """Цели в spec (create_campaign) или changes (update_campaign_settings) — как в брифе: _resolve_goals."""
+
+    def expand(ctx: Context, args: dict) -> dict:
+        return {**args, key: _resolve_goals(ctx, args[key])} if isinstance(args.get(key), dict) else args
+
+    return expand
+
+
+_ARG_EXPANDERS = {
+    "set_ads_extras": _extras_scope_args,
+    "create_campaign": _goal_args("spec"),
+    "update_campaign_settings": _goal_args("changes"),
+}
 
 
 _AD_ACTIONS = {
@@ -4921,12 +5032,23 @@ _PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 _PLACEHOLDER_STAGES = ("keywords", "negatives", "ads", "extras")
+# «Группа: Бренд» строкой таблицы фраз — подпись группы (она пишется в section), не фраза: с «:» Директ её не примет.
+_GROUP_LABEL_RE = re.compile(r"(?:группа|подгруппа|кластер|сегмент)\s*№?\s*\d*\s*:", re.IGNORECASE)
+# «скачать; загрузить; установить» в одной ячейке — несколько фраз; у минус-фраз так же склеивают и запятой.
+_PHRASE_GLUE = {"keyword": re.compile(r"\s*;\s*"), "negative": re.compile(r"\s*[;,]\s*")}
 # «Группа / Объявление 2» — у группы новой кампании одно объявление; так раньше называли второе.
 _AD_SUFFIX_RE = re.compile(r"\s*/\s*объявление\s*№?\s*\d+\s*$", re.IGNORECASE)
 
 
 def _placeholder(text) -> bool:
     return bool(_PLACEHOLDER_RE.fullmatch(str(text or "").strip()))
+
+
+def _phrase_problems(text: str, kind: str) -> list[str]:
+    """Что во фразе («keyword») или минус-фразе («negative») Директ не примет."""
+    from app import direct_rules
+
+    return direct_rules.negative_problems(text) if kind == "negative" else direct_rules.keyword_problems(text)
 
 
 def _ad_group(section) -> str:
@@ -5112,8 +5234,13 @@ def _q_items(ctx: Context, args: dict) -> dict:
     seen: set[tuple] = set()
     too_long: list[str] = []
     placeholders: list[str] = []
+    bad_phrases: list[str] = []
     glued = False
-    for item in raw if isinstance(raw, list) else []:
+    items = list(raw) if isinstance(raw, list) else []
+    i = 0
+    while i < len(items):
+        item = items[i]
+        i += 1
         if isinstance(item, str):
             item = {"cells": [item]}
         if not isinstance(item, dict):
@@ -5139,6 +5266,18 @@ def _q_items(ctx: Context, args: dict) -> dict:
         if stage in _PLACEHOLDER_STAGES and _placeholder(cells[0]):
             placeholders.append(f"«{cells[0]}»")
             continue
+        if stage in ("keywords", "negatives"):
+            phrase_kind = "negative" if stage == "negatives" or kind == "negative" else "keyword"
+            if _GROUP_LABEL_RE.match(cells[0]):
+                continue
+            parts = [p for p in _PHRASE_GLUE[phrase_kind].split(cells[0]) if p.strip()]
+            if len(parts) > 1:
+                # Каждая фраза — своей строкой, сразу за этой, с теми же колонками и группой.
+                items[i:i] = [{**item, "cells": [part, *cells[1:]]} for part in parts[1:]]
+                cells[0] = parts[0]
+            problems = _phrase_problems(cells[0], phrase_kind)
+            if problems:
+                bad_phrases.append(f"«{cells[0]}» — {problems[0]}")
         if stage == "keywords" and len(cells) > 1 and section and _item_key(cells[1]) == _item_key(section):
             # Вторая колонка фраз — частотность; название группы там — повтор section.
             cells[1] = ""
@@ -5163,9 +5302,20 @@ def _q_items(ctx: Context, args: dict) -> dict:
         if stage == "extras" and kind == "extra":
             where = section.lower()
             limit = SITELINK_TITLE_LEN if "быстр" in where else CALLOUT_LEN if "уточнен" in where else None
-        if limit and len(cells[0]) > limit:
-            too_long.append(f"«{cells[0]}» ({len(cells[0])} > {limit})")
+        # У текста «узкие» знаки !,.;:" Директ не считает (их до 15), у заголовков и расширений — считает.
+        narrow = kind == "text"
+        if limit and length_problem(cells[0], limit, narrow=narrow):
+            size = direct_size(cells[0], narrow=narrow)
+            too_long.append(
+                f"«{cells[0]}» ({size} > {limit})"
+                if size > limit
+                else f"«{cells[0]}» (больше {MAX_NARROW} узких знаков)"
+            )
             glued = glued or (stage == "ads" and bool(re.search(r"\s\|\s|;\s", cells[0])))
+        if stage == "extras" and kind == "extra" and "быстр" in section.lower():
+            description = next((link["description"] for link in _extra_links(section, {"cells": cells})[1]), "")
+            if len(description) > SITELINK_DESC_LEN:
+                too_long.append(f"описание «{description}» ({len(description)} > {SITELINK_DESC_LEN})")
         rows.append(
             {"n": len(rows) + 1, "section": section, "kind": kind, "cells": cells, "checked": _bool(item, "checked", True)}
         )
@@ -5182,6 +5332,13 @@ def _q_items(ctx: Context, args: dict) -> dict:
             f"В первой ячейке подпись вместо текста: {_preview(placeholders, 5)}. Первая ячейка строки — сам "
             "заголовок, текст, фраза или ссылка, как он уйдёт в Директ; нумеровать строки не нужно. Пришли таблицу "
             "заново с настоящими текстами.",
+        )
+    if bad_phrases:
+        raise YandexError(
+            "args",
+            "Директ такие фразы не примет: " + _preview(bad_phrases, 5) + ". Во фразе — только слова и операторы "
+            "Директа (! + - \" [ ] ( ) |), без тире, двоеточий, запятых и эмодзи; одна строка — одна фраза. Исправь "
+            "и пришли таблицу заново.",
         )
     if too_long:
         hint = (
@@ -5792,7 +5949,9 @@ TOOLS = [
                 "description": "обязательно в stage=goals сборки по шагам: с чем сервис создаст черновик в Директе "
                 "сразу после согласования брифа — {account_id (если кабинетов несколько), name, type "
                 "(TEXT_CAMPAIGN|UNIFIED_CAMPAIGN), region_ids (find_regions), strategy {search, network, "
-                "weekly_budget_rub, goal_id, ...}, daily_budget_rub, href — посадочная страница}. В stage=settings "
+                "weekly_budget_rub, goal_id — id из goals проекта, ...}, priority_goals [{goal_id, value_rub}] — "
+                "ключевые цели, рядом со strategy, а не внутри неё (для *_MULTIPLE_GOALS от 2), daily_budget_rub, "
+                "href — посадочная страница}. В stage=settings "
                 "— только уточняемые поля (name, region_ids, strategy, daily_budget_rub, href); сервис сам запишет "
                 "их в черновик",
             },
@@ -6683,7 +6842,8 @@ def _project_prompt(ctx: Context) -> str:
         "приносили конверсии), get_search_queries с with_conversions, get_wordstat по 1–5 главным фразам с "
         "регионами кампании. Короткий отчёт с цифрами таблицей, затем propose_items stage=analysis — направления, "
         "они станут группами (направление, показов в месяц, откуда идея). 3) Ключи и группы — propose_items "
-        "stage=keywords: фразы согласованных направлений с частотой из get_wordstat, section — группа; минус-фразы "
+        "stage=keywords: фразы согласованных направлений с частотой из get_wordstat, section — группа (строку-подпись "
+        "«Группа: …» не добавляй); одна строка — одна фраза, без «;», «:» и тире; минус-фразы "
         "кампании — там же строками kind=negative с section «Минус-фразы» или отдельной таблицей stage=negatives. "
         "4) Аудитории — когда они помогут цели: get_audiences (цели проекта, готовые условия кабинета, "
         "интересы), затем propose_items stage=audiences: строка — аудитория, cells [название, почему], audience — "
@@ -6697,7 +6857,8 @@ def _project_prompt(ctx: Context) -> str:
         "интересы и группы без фраз не предлагай. В create_campaign аудитории — в groups[].audiences объектами "
         "audience из согласованных строк. "
         "5) Заголовки и тексты — propose_items stage=ads: каждой группе до 7 заголовков (kind=title, до 56 "
-        "знаков) и до 3 текстов (kind=text, до 81) под её фразы, section — группа. Одна строка — один заголовок или текст: не склеивай несколько через «;» "
+        "знаков, считая знаки препинания) и до 3 текстов (kind=text, до 81 знака без «узких» !,.;:\") под её фразы, "
+        "section — группа. Одна строка — один заголовок или текст: не склеивай несколько через «;» "
         "или «|», не пиши подписей вроде «Заголовок 1» — в первой ячейке сам текст. На доске у группы одно "
         "объявление: section — точное название группы с доски, без «/ Объявление N». Если ТЗ просит несколько "
         "объявлений в группе (например, 3) — в таблице первое, а остальные сразу, как этот шаг согласован и "
@@ -6716,7 +6877,8 @@ def _project_prompt(ctx: Context) -> str:
         "(необязательные шаги пропускает только маркетолог). В группе до 5 картинок; в create_campaign "
         "согласованные хэши — в ad.extras.image_hashes своей группы. 7) Ссылка и расширения — "
         "propose_items stage=extras: ссылка или шаблон проекта; быстрые ссылки — строка на ссылку с "
-        "section «Быстрые ссылки» (текст до 30 знаков, ссылка, описание до 60); уточнения — строка на уточнение "
+        "section «Быстрые ссылки», cells [текст до 30 знаков, ссылка, описание до 60] — ссылка и описание в разных "
+        "ячейках; уточнения — строка на уточнение "
         "с section «Уточнения» (до 25 знаков); или у какого объявления взять расширения. В create_campaign "
         "согласованные быстрые ссылки и уточнения — в ad.extras каждой группы. 8) Настройки — propose_items stage=settings: строки «Регион», «Тип кампании», "
         "«Стратегия», «Бюджет» (сумма и «в день» или «в неделю»), «Даты», «Цель»; регион — тот, что в брифе, "
@@ -7114,6 +7276,7 @@ _BUILD_REQUIRED = ("goals", "analysis", "keywords", "ads", "settings")
 _BUILD_FACTS = {"goals": "goals", "analysis": "directions", "extras": "extras", "settings": "settings"}
 NO_GROUP = "Без группы"
 SITELINK_TITLE_LEN = 30
+SITELINK_DESC_LEN = 60
 CALLOUT_LEN = 25
 _LINK_RE = re.compile(r"(https?://|www\.)\S+", re.I)
 
@@ -7148,6 +7311,9 @@ def _row_item(row: dict, action: dict, pending: bool) -> dict:
     )
 
 
+_HREF_GLUED = re.compile(r"(\S+)\s+[—–|:,;-]*\s*(.*?)\s*", re.S)
+
+
 def _extra_links(section: str, row: dict) -> tuple[str, list[dict]]:
     """Строка этапа «Ссылка и расширения» → ("sitelink" | "callout", [{text, href, description}]); "" — обычная.
 
@@ -7169,6 +7335,11 @@ def _extra_links(section: str, row: dict) -> tuple[str, list[dict]]:
         rest = [c for c in cells[1:] if c]
         href = next((c for c in rest if re.match(r"(https?://|www\.|/)", c, re.I)), "")
         description = next((c for c in rest if c != href), "") if kind == "sitelink" else ""
+        # «https://site.ru/?ref=1 — Откройте кабинет»: адрес и описание в одной ячейке.
+        glued = _HREF_GLUED.fullmatch(href)
+        if glued:
+            href = glued.group(1)
+            description = description or (glued.group(2) if kind == "sitelink" else "")
         return kind, [{"text": cells[0], "href": href, "description": description}] if cells and cells[0] else []
     kind = "sitelink" if "быстр" in head else "callout" if "уточнен" in head else ""
     if not kind or len(cells) < 2:
@@ -9314,8 +9485,9 @@ def _board_set_checks(action: dict, off: set[int]) -> bool:
 
 def _board_text_problem(kind: str, text: str) -> str:
     limit = _ITEM_LIMITS.get(kind)
-    if limit and len(text) > limit:
-        return f"«{text}» длиннее {limit} знаков ({len(text)})"
+    size = direct_size(text, narrow=kind == "text")
+    if limit and size > limit:
+        return f"«{text}» длиннее {limit} знаков ({size})"
     if kind in ("keyword", "negative"):
         words = [w for w in text.split() if not w.startswith("-")] if kind == "keyword" else text.split()
         if len(words) > 7:
@@ -10015,7 +10187,7 @@ def _regen_messages(ws: dict, build: dict, kind: str, bucket: list[dict], item: 
 def _regen_problem(build: dict, kind: str, group: str, item: dict | None, bucket: list[dict], text: str) -> str:
     """Почему вариант не годится ('' — годится): те же проверки, что у правки доски, и запреты ТЗ."""
     limit = _REGEN_LIMITS.get(kind)
-    if limit and len(text) > limit:
+    if limit and length_problem(text, limit, narrow=kind == "text"):
         return "длинный"
     words = (build.get("requirements") or {}).get("banned_words") or []
     if kind != "keyword" and kind != "negative" and words and _banned_hits(words, [text]):

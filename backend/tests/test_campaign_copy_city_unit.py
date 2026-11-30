@@ -97,8 +97,10 @@ def test_display_path_gets_translit():
 def test_too_long_limits():
     assert too_long("а" * 56, "Title") == ""
     assert too_long("а" * 57, "Title") == "длиннее 56 знаков"
-    # Узкие знаки в лимит не входят.
-    assert too_long("а" * 55 + "!.,", "Title") == ""
+    # Узкие знаки не входят в лимит текста и заголовка 2, а в заголовке 1 считаются (документация ads.add).
+    assert too_long("а" * 80 + "!.,", "Text") == ""
+    assert too_long("а" * 30 + ".", "Title2") == ""
+    assert too_long("а" * 55 + "!.,", "Title") == "длиннее 56 знаков"
     assert too_long("а" * 26, "Callout") == "длиннее 25 знаков"
     assert too_long("раз два три четыре пять шесть семь восемь", "Keyword") == "больше 7 слов"
     assert too_long("окна -москва -дешево", "Keyword") == ""
