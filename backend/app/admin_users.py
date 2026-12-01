@@ -313,7 +313,7 @@ def card(user_id: int, *, now=None) -> dict:
         ai_days = conn.execute(
             """
             SELECT (created_at AT TIME ZONE 'Europe/Moscow')::date AS day,
-                   SUM(cost_rub) AS cost, SUM(charged) AS units, COUNT(*) AS calls
+                   COALESCE(SUM(cost_rub), 0) AS cost, COALESCE(SUM(charged), 0) AS units, COUNT(*) AS calls
             FROM ai_usage WHERE user_id = %s AND created_at >= %s GROUP BY 1 ORDER BY 1
             """,
             (user_id, since),
@@ -321,8 +321,9 @@ def card(user_id: int, *, now=None) -> dict:
         ai_tasks = conn.execute(
             """
             SELECT COALESCE(NULLIF(task, ''), kind) AS task, kind,
-                   SUM(cost_rub) AS cost, SUM(charged) AS units, COUNT(*) AS calls
-            FROM ai_usage WHERE user_id = %s AND created_at >= %s GROUP BY 1, 2 ORDER BY SUM(cost_rub) DESC
+                   COALESCE(SUM(cost_rub), 0) AS cost, COALESCE(SUM(charged), 0) AS units, COUNT(*) AS calls
+            FROM ai_usage WHERE user_id = %s AND created_at >= %s GROUP BY 1, 2
+            ORDER BY SUM(cost_rub) DESC NULLS LAST, COUNT(*) DESC
             """,
             (user_id, since),
         ).fetchall()

@@ -203,6 +203,19 @@ def test_card(db, world):
         admin_users.card(999999)
 
 
+def test_card_with_spend_without_cost(db, world):
+    """Записи ИИ без себестоимости (у модели не было цен): карточка открывается, рубли такого дня — 0.
+    Раньше сумма за день была NULL и карточка падала с 500."""
+    paying = world["ids"][0]
+    _spend(db, paying, 4, None, ago=2, task="test")
+    _spend(db, paying, 1, None, ago=2, task="test")
+    c = admin_users.card(paying)
+    day = (now_msk().date() - timedelta(days=2)).isoformat()
+    assert {"day": day, "cost_rub": 0.0, "units": 5.0} in c["ai_days"]
+    assert ("test", 2, 0.0, 5.0) in [(t["task"], t["calls"], t["cost_rub"], t["units"]) for t in c["ai_tasks"]]
+    assert c["ai_tasks"][-1]["task"] == "test"  # без рублей — в конце списка
+
+
 def test_api(world):
     paying = world["ids"][0]
     client = TestClient(app)
