@@ -58,6 +58,14 @@ MAX_SAME_ERROR = 3
 # Столько шагов подряд, где не удалось ничего, — стоп.
 MAX_ERROR_STEPS = 5
 HISTORY_MESSAGES = 60
+# История занимает не больше этой доли окна модели вместе с правилами и инструментами; остальное — запас на ход:
+# чтения, ответ. Не влезает — сначала сильнее укорачиваются старые чтения, потом уходят старые реплики целиком.
+HISTORY_SHARE = 0.6
+HISTORY_MIN_TOKENS = 4_000
+# Старые чтения при нехватке места — до стольких знаков (обычно OLD_RESULT_CHARS).
+TIGHT_RESULT_CHARS = 400
+# Запрос больше этой доли окна — аварийно укорачиваем чтения текущего хода, кроме последнего шага.
+EMERGENCY_SHARE = 0.9
 # Ответы чтения из прошлых ходов в запрос идут укороченными: полный вызов с ~100 тыс. токенов не укладывался во
 # время ответа. Нужны данные — модель читает заново; согласования, ответы на вопросы и записи не сокращаются.
 OLD_RESULT_CHARS = 1500
@@ -13548,9 +13556,18 @@ def _wants_vision(chat_id: int) -> bool:
 
 
 def _history(
-    chat_id: int, *, general: bool = False, workspace_id: int | None = None, images: bool = False
+    chat_id: int,
+    *,
+    general: bool = False,
+    workspace_id: int | None = None,
+    images: bool = False,
+    budget: int | None = None,
+    info: dict | None = None,
 ) -> list[dict]:
-    """Сообщения чата для модели. images — модель видит картинки: последние приложенные уходят ей в запросе."""
+    """Сообщения чата для модели. images — модель видит картинки: последние приложенные уходят ей в запросе.
+
+    budget — сколько токенов может занять история (_fit_history); info — сюда пишется first_id: с какого
+    сообщения чата начинается история (всё раньше модель видит только сводкой)."""
     with pool.connection() as conn:
         rows = conn.execute(
             "SELECT * FROM ai_messages WHERE chat_id = %s ORDER BY id DESC LIMIT 400", (chat_id,)
@@ -13596,9 +13613,13 @@ def _history(
     )
 
     out: list[dict] = []
+    starts: list[tuple[int, int]] = []  # (позиция в out, id сообщения) — реплики маркетолога, с них можно начать
+    old_reads: list[int] = []  # позиции в out — чтения прошлых ходов
     i = 0
     while i < len(rows):
         r = rows[i]
+        if r["role"] == "user" and not _is_detached(r):
+            starts.append((len(out), r["id"]))
         if r["role"] == "assistant" and r.get("tool_calls"):
             calls = r["tool_calls"]
             out.append(
@@ -13620,6 +13641,8 @@ def _history(
                 content = answered.get(c["id"], json.dumps({"ok": False, "error": "нет результата"}, ensure_ascii=False))
                 if (i < last_user or i in old_steps) and c["name"] in READ_TOOLS:
                     content = _shorten_result(content)
+                    if i < last_user:
+                        old_reads.append(len(out))
                 out.append({"role": "tool", "tool_call_id": c["id"], "content": content})
             out += board_notes(rows[j - 1]["id"])
             i = j
@@ -13649,7 +13672,65 @@ def _history(
             out.append({"role": r["role"], "content": content})
         out += board_notes(r["id"])
         i += 1
-    return out + board_notes(None)
+    out += board_notes(None)
+    if info is not None:
+        info["first_id"] = rows[0]["id"] if rows else None
+    if budget is None:
+        return out
+    return _fit_history(out, starts, old_reads, budget, info)
+
+
+def _fit_history(
+    out: list[dict], starts: list[tuple[int, int]], old_reads: list[int], budget: int, info: dict | None = None
+) -> list[dict]:
+    """История в budget токенов. Сначала уходит то, что можно прочитать заново: чтения прошлых ходов — до
+    TIGHT_RESULT_CHARS; потом старые реплики целиком, с начала, так что история по-прежнему начинается с
+    реплики маркетолога. Последняя реплика маркетолога и всё после неё остаются всегда."""
+    sizes = [ai.estimate_tokens([m]) for m in out]
+    if sum(sizes) <= budget:
+        return out
+    out = list(out)
+    for k in old_reads:
+        out[k] = {**out[k], "content": _shorten_result(out[k]["content"], TIGHT_RESULT_CHARS)}
+        sizes[k] = ai.estimate_tokens([out[k]])
+    total = sum(sizes)
+    if total <= budget or len(starts) < 2:
+        return out
+    cut = 0
+    for pos, msg_id in starts[1:]:
+        total -= sum(sizes[cut:pos])
+        cut = pos
+        if info is not None:
+            info["first_id"] = msg_id
+        if total <= budget:
+            break
+    return out[cut:]
+
+
+_SQUEEZED_NOTE = (
+    "[Память модели почти заполнена: данные чтений выше в этом ходе укорочены. Нужны подробности — читай заново "
+    "только нужное, узкими запросами (фильтры, меньше полей), и не перечитывай то, что уже есть в сводке сборки]"
+)
+
+
+def _squeeze_turn(history: list[dict]) -> list[dict]:
+    """Аварийно: запрос подошёл к пределу окна. Чтения всех шагов, кроме последнего, — до OLD_RESULT_CHARS."""
+    names: dict[str, str] = {}
+    last_step = max((i for i, m in enumerate(history) if m.get("role") == "assistant" and m.get("tool_calls")), default=-1)
+    out = []
+    for i, m in enumerate(history):
+        if m.get("role") == "assistant":
+            for c in m.get("tool_calls") or []:
+                names[c.get("id")] = (c.get("function") or {}).get("name") or c.get("name") or ""
+        if (
+            i < last_step
+            and m.get("role") == "tool"
+            and names.get(m.get("tool_call_id")) in READ_TOOLS
+            and isinstance(m.get("content"), str)
+        ):
+            m = {**m, "content": _shorten_result(m["content"])}
+        out.append(m)
+    return out
 
 
 # --- Заполненность контекста («Память разговора» в строке ввода) ------------------------------------
@@ -14929,12 +15010,14 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
             log.warning("Выжимка решений для чата %s не собрана", chat_id, exc_info=True)
         system = {"role": "system", "content": _system_prompt(ctx)}
         tools = GENERAL_TOOLS if ctx.general else TOOLS
+        window = cfg.get("context_window") or ai.DEFAULT_CONTEXT_WINDOW
+        budget = max(int(window * HISTORY_SHARE) - ai.estimate_tokens([system], tools), HISTORY_MIN_TOKENS)
         guard = _LoopGuard()
         nudge = False  # следующий запрос — повтор пустого ответа с просьбой дописать текст
         nudged = False  # просьба уже была в этом ходе: второй раз не просим
         held_followups: list[str] = []
         for n in range(MAX_STEPS):
-            history = _history(chat_id, general=ctx.general, workspace_id=ctx.ws_id, images=vision)
+            history = _history(chat_id, general=ctx.general, workspace_id=ctx.ws_id, images=vision, budget=budget)
             if not history or (history[-1]["role"] == "assistant" and not history[-1].get("tool_calls")):
                 break
             step(n, "ИИ думает…")
@@ -14950,6 +15033,11 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
             nudge = False
             messages = [system, *history, *tail]
             request = (ai.estimate_tokens(messages, tools), len(history))
+            if request[0] > window * EMERGENCY_SHARE:
+                history = _squeeze_turn(history)
+                tail.insert(0, {"role": "user", "content": _SQUEEZED_NOTE})
+                messages = [system, *history, *tail]
+                request = (ai.estimate_tokens(messages, tools), len(history))
             try:
                 reply = ai.complete({**cfg, "volatile_tail": len(tail)}, messages, tools)
             except YandexError as exc:
@@ -14962,6 +15050,8 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
             if reply.get("fallback"):
                 # Выбранная модель недоступна у провайдера — ход доводит запасная.
                 cfg = reply["fallback"]
+                window = cfg.get("context_window") or window
+                budget = max(int(window * HISTORY_SHARE) - ai.estimate_tokens([system], tools), HISTORY_MIN_TOKENS)
             used = (reply.get("usage") or {}).get("tokens_in") or request[0]
             _save_context(
                 chat_id, context_meter(messages, tools, used, cfg.get("context_window") or 0, tail=len(tail))
