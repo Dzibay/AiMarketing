@@ -945,7 +945,7 @@ def _t_remember(ctx: Context, args: dict) -> dict:
 
 
 # Ответы, общие для всего клиента по умолчанию (если у проекта есть клиент): критерий успеха клиента.
-CLIENT_FACT_KEYS = frozenset({"success_criteria"})
+CLIENT_FACT_KEYS = frozenset({"success_criteria", "banned_words"})
 
 
 def _fact_scope(ctx, key: str, raw=None) -> str:
@@ -5230,6 +5230,9 @@ def _image_rows(ctx: Context, args: dict, rows: list[dict]) -> int:
     return default if default is not None else rows[0]["image"]["account_id"]
 
 
+_LEN_COUNTER_RE = re.compile(r"\s*[(\[]?\d{1,2}\s*/\s*(25|30|56|60|75|81)(\s*(зн|симв)\w*\.?)?[)\]]?\s*$", re.I)
+
+
 def _q_items(ctx: Context, args: dict) -> dict:
     """propose_items → таблица на согласование: строки с галочками, маркетолог снимает лишние."""
     stage = str(args.get("stage") or "other").strip().lower()
@@ -5261,6 +5264,9 @@ def _q_items(ctx: Context, args: dict) -> dict:
         if not isinstance(cells, list):
             cells = [item.get("text")]
         cells = [_line(c, 300) for c in cells[:MAX_ITEM_COLUMNS]]
+        if stage in ("ads", "extras"):
+            # Счётчик длины «15/30», который модель приписывает к тексту, — не часть объявления.
+            cells = [_LEN_COUNTER_RE.sub("", c) for c in cells]
         if not cells or not cells[0]:
             continue
         kind = str(item.get("kind") or "").strip().lower()
@@ -5664,7 +5670,9 @@ TOOLS = [
     _fn(
         "remember_fact",
         "Запомнить ответ маркетолога о проекте — только то, что он сам сказал или подтвердил. Тот же key "
-        "заменяет прежний ответ. Механика конверсий за 0 ₽ — key zero_cost_scheme.",
+        "заменяет прежний ответ. Механика конверсий за 0 ₽ — key zero_cost_scheme. Запреты маркетолога на "
+        "слова в объявлениях — key banned_words, answer — весь список через запятую вместе с прежними, основами "
+        "слов («впн, vpn, обход»): сервис сам не пропустит их в объявления и расширения.",
         {
             "key": {"type": "string", "description": "латиницей, напр. zero_cost_scheme, success_criteria"},
             "question": {"type": "string", "description": "о чём вопрос, коротко"},
@@ -5675,7 +5683,8 @@ TOOLS = [
                 "description": "только если у проекта есть клиент: client — общее для всех проектов клиента "
                 "(договорённости, запреты, критерий успеха клиента, схема оплаты), site — только этот сайт. "
                 "По умолчанию site, для success_criteria — client. Если неясно, для чего ответ, спроси маркетолога: "
-                "«для этого сайта» или «для всего клиента»; запомнив, скажи, где запомнил",
+                "«для этого сайта» или «для всего клиента»; запомнив, скажи, где запомнил. banned_words — по "
+                "умолчанию client",
             },
         },
         ["key", "answer"],
@@ -5930,6 +5939,11 @@ TOOLS = [
                 "type": "boolean",
                 "description": "true — маркетолог попросил изменить или дополнить уже согласованный этап; в таблице "
                 "только меняемые и новые строки",
+            },
+            "tz_checked": {
+                "type": "boolean",
+                "description": "true — сервис указал расхождение с ТЗ (стратегия, цель, площадки, число групп), а "
+                "маркетолог в ответе подтвердил, что так и надо",
             },
             "new_campaign": {
                 "type": "boolean",
@@ -6815,6 +6829,14 @@ def _project_prompt(ctx: Context) -> str:
         "Механику схемы и причины спадов не придумывай: выведи из данных и сверь вывод с маркетологом. Ответы с "
         "key запоминаются сами; remember_fact — для того, что маркетолог сказал или подтвердил обычным "
         "сообщением, а не для твоих догадок.",
+        "- Запрет маркетолога на слова или формулировки в объявлениях («без VPN», «не пиши про обход») — в любом "
+        "сообщении, не только в брифе: сразу remember_fact key banned_words (весь список с прежними, основами "
+        "слов). Если у кампаний, о которых речь, уже есть объявления или расширения — проверь их тексты "
+        "(get_ads) и назови, где запрет нарушен, с предложением исправить. Запрещённое не пиши ни в карточках, "
+        "ни в новых кампаниях.",
+        "- В сборке работай только с кампанией и доской этого чата: группы и тексты параллельных сборок в других "
+        "чатах не упоминай и не переноси. Групп больше или меньше, чем в ТЗ, — скажи почему и спроси. Проверка "
+        "«Группы не повторяются» на доске или в get_build нашла дубли — назови их и предложи объединить.",
         "- Предлагай действия сам, когда их подсказывают данные: вызови инструмент действия — пользователь увидит "
         "карточку «Выполнить / Отклонить». Не спрашивай разрешения текстом. В reason коротко объясни зачем. "
         "То, что по доступу выполнится без согласования, делай только по просьбе пользователя или по "
@@ -7074,7 +7096,50 @@ def _project_prompt(ctx: Context) -> str:
     files = _context_files_block(ctx)
     if files:
         lines += ["", files]
+    if getattr(ctx, "chat_id", None) is not None:
+        lines += _chat_plan_lines(ctx.chat_id)
     return "\n".join(lines)
+
+
+def plan_lines(steps: list[dict], approved: list[int], done: set[int], goal: str = "", comment: str = "") -> list[str]:
+    """Согласованный план чата для промпта: шаги с отметками, чтобы «продолжай по плану» не терял его (чат 134)."""
+    chosen = [s for s in steps if s.get("n") in approved]
+    if not chosen:
+        return []
+    out = ["", "Согласованный план этого чата" + (f" — {goal}" if goal else "") + ":"]
+    for s in chosen:
+        mark = "сделано" if s["n"] in done else "не сделано"
+        detail = " → ".join(p for p in (s.get("before") or "", s.get("after") or "") if p)
+        out.append(f"- {s['n']}. {s['title']}" + (f" ({detail})" if detail else "") + f" — {mark}")
+    if comment:
+        out.append(f"- Комментарий маркетолога к плану: {comment}")
+    out.append(
+        "- Это рамка работы: делай только эти шаги (действия — с plan_step). Чего в плане нет — например, правок, "
+        "если план про анализ, — не делай и не предлагай карточкой без нового propose_plan и согласия маркетолога."
+    )
+    return out
+
+
+def _chat_plan_lines(chat_id: int) -> list[str]:
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT id, args, result FROM ai_actions WHERE chat_id = %s AND tool = 'propose_plan' AND status = 'done' "
+            "ORDER BY id DESC LIMIT 1",
+            (chat_id,),
+        ).fetchone()
+        if row is None:
+            return []
+        done = conn.execute(
+            "SELECT DISTINCT args->>'plan_step' AS n FROM ai_actions WHERE chat_id = %s AND id > %s AND status = 'done' "
+            "AND COALESCE(args->>'plan_step', '') <> ''",
+            (chat_id, row["id"]),
+        ).fetchall()
+    args, result = row["args"] or {}, row["result"] or {}
+    steps = [s for s in args.get("steps") or [] if isinstance(s, dict)]
+    numbers = {int(r["n"]) for r in done if str(r["n"]).isdigit()}
+    return plan_lines(
+        steps, list(result.get("approved_steps") or []), numbers, str(args.get("goal") or ""), str(result.get("comment") or "")
+    )
 
 
 # --- Чаты и сообщения ---------------------------------------------------------------------------
@@ -7286,6 +7351,12 @@ _BUILD_OPTIONAL = {"negatives", "audiences", "images", "extras"}
 # Минус-фразы и аудитории — часть шага «Группы и фразы»: начатый следующий этап их закрывает, как раньше.
 _BUILD_OWN_STEPS = {"images", "extras"}
 _BUILD_STARTS = {"goals", "analysis"}
+# Минус-фразы и аудитории, о которых сказано в брифе (цели, анализ, прочие требования ТЗ), начатый следующий этап
+# не закрывает: в чате 138 их исследовали, пообещали карточку и молча перешли к объявлениям.
+_BRIEF_WANTS = {
+    "negatives": re.compile(r"минус|negative", re.I),
+    "audiences": re.compile(r"аудитор|ретаргет|look-?alike|похож\w* пользовател", re.I),
+}
 _BUILD_REQUIRED = ("goals", "analysis", "keywords", "ads", "settings")
 _BUILD_FACTS = {"goals": "goals", "analysis": "directions", "extras": "extras", "settings": "settings"}
 NO_GROUP = "Без группы"
@@ -7710,6 +7781,77 @@ def _banned_hits(words: list[str], texts: list[str]) -> list[str]:
     return hits
 
 
+# Запреты маркетолога, названные в чате, а не в брифе («без VPN и обхода»): помнятся для клиента (remember_fact
+# key banned_words) и не пускаются кодом в тексты объявлений и расширений — в чатах 130 и 145 запрещённое уточнение
+# согласовали и перенесли в новые кампании.
+BAN_FACT_KEYS = frozenset({"banned_words", "forbidden_words", "stop_words", "запреты"})
+_BAN_TEXT_KEYS = ("title", "title2", "text", "description")
+_BAN_SKIP_KEYS = frozenset({"keywords", "negative_keywords", "negatives", "audiences", "goals", "strategy", "href"})
+
+
+def parse_bans(raw) -> list[str]:
+    """«VPN, ВПН; обход» → ["vpn", "впн", "обход"]: основы слов в нижнем регистре, без повторов."""
+    parts = raw if isinstance(raw, list) else re.split(r"[,;\n]", str(raw or ""))
+    words: list[str] = []
+    for value in parts:
+        word = _line(value, 60).strip(" «»\"'.").lower()
+        if word and word not in words:
+            words.append(word)
+    return words[:MAX_BANNED_WORDS]
+
+
+def standing_bans(ctx) -> list[str]:
+    """Запреты из памяти проекта и клиента."""
+    words: list[str] = []
+    for key, fact in _known_facts(ctx).items():
+        if key in BAN_FACT_KEYS:
+            words += [w for w in parse_bans(fact.get("answer")) if w not in words]
+    return words
+
+
+def _ad_texts(node) -> list[str]:
+    """Тексты объявлений и расширений в аргументах инструмента: заголовки, тексты, быстрые ссылки, уточнения."""
+    out: list[str] = []
+    if isinstance(node, list):
+        for item in node:
+            out += _ad_texts(item)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key in _BAN_SKIP_KEYS:
+                continue
+            if key in _BAN_TEXT_KEYS and isinstance(value, str):
+                out.append(value)
+            elif key == "callouts" and isinstance(value, list):
+                out += [v for v in value if isinstance(v, str)] + _ad_texts([v for v in value if isinstance(v, dict)])
+            elif isinstance(value, (dict, list)):
+                out += _ad_texts(value)
+    return out
+
+
+def _ban_error(hits: list[str]) -> YandexError:
+    return YandexError(
+        "args",
+        f"Запрещено маркетологом: {_preview(hits, 4)}. Перепиши эти строки без запрещённых слов и их форм — "
+        "с ними в карточку и в Директ они не пойдут.",
+    )
+
+
+_BAN_TOOLS = ("create_campaign", "create_text_ad", "update_text_ad", "update_text_ads", "set_ads_extras")
+
+
+def _ban_guard(ctx, name: str, args: dict) -> None:
+    """Тексты объявлений и расширений против запретов маркетолога (память и требования сборки этого чата)."""
+    if name not in _BAN_TOOLS:
+        return
+    words = standing_bans(ctx)
+    if getattr(ctx, "chat_id", None) is not None and getattr(ctx, "ws_id", None) is not None:
+        build, _created = _chat_build(ctx)
+        words += [w for w in ((build or {}).get("requirements") or {}).get("banned_words") or [] if w not in words]
+    hits = _banned_hits(words, list(dict.fromkeys(_ad_texts(args)))) if words else []
+    if hits:
+        raise _ban_error(hits)
+
+
 def requirements_text(req: dict | None) -> str:
     """Требования словами — для модели."""
     if not req:
@@ -8093,6 +8235,23 @@ def _settings_check(build: dict) -> dict | None:
     return {**check, "state": "ok", "note": note[:140] + ("…" if len(note) > 140 else "")}
 
 
+def duplicate_groups(groups: list[dict]) -> list[str]:
+    """Группы-дубли: одно название без учёта регистра и пробелов или один и тот же набор фраз → «А» = «Б»."""
+    out: list[str] = []
+    seen: dict = {}
+    for g in groups:
+        name = " ".join(str(g["name"]).lower().replace("ё", "е").split())
+        phrases = frozenset(_item_key(k["text"], "keyword") for k in _checked(g["keywords"]))
+        for key in (("name", name), ("phrases", phrases) if phrases else None):
+            if key is None:
+                continue
+            if key in seen and seen[key] != g["name"]:
+                out.append(f"«{seen[key]}» = «{g['name']}»")
+                break
+            seen.setdefault(key, g["name"])
+    return out
+
+
 def _build_checks(build: dict, *, link_template: bool) -> list[dict]:
     """«Проверка готовности» перед созданием черновика: ok — всё в порядке, warn — можно, но стоит
     посмотреть, bad — Директ или проверка черновика не пропустят."""
@@ -8133,6 +8292,10 @@ def _build_checks(build: dict, *, link_template: bool) -> list[dict]:
             if by_audience:
                 note += f"; по аудитории без фраз: {_preview([f'«{n}»' for n in by_audience], 3)}"
             add("keywords", "Фразы в группах", "ok", note)
+        dups = duplicate_groups(groups)
+        if dups:
+            # Три одинаковые группы «HAPP — iPhone» в сборке 151 никто не заметил.
+            add("dup_groups", "Группы не повторяются", "warn", "одинаковые: " + _preview(dups, 3))
 
         ads = {g["name"]: ([t["text"] for t in _checked(g["titles"])], [t["text"] for t in _checked(g["texts"])]) for g in groups}
         no_ad = [name for name, (titles, texts) in ads.items() if not titles or not texts]
@@ -8416,6 +8579,12 @@ def campaign_build(actions: list[dict], *, link_template: bool = False) -> dict 
     held_stages = {(a.get("args") or {}).get("stage") for a in held} - staged
     if shared_negatives and "keywords" in held_stages:
         held_stages.add("negatives")
+    brief_text = " ".join(
+        f"{i.get('text') or ''} {i.get('value') or ''} {i.get('note') or ''}"
+        for out in ("goals", "directions")
+        for i in _checked(facts[out])
+    ) + " " + " ".join(str(v) for v in (requirements or {}).get("other") or [])
+    wanted = {key for key, pattern in _BRIEF_WANTS.items() if pattern.search(brief_text)}
     stages = []
     later_started = False
     # Кампания уже создана старой карточкой create_campaign — сборка окончена, ждать необязательных шагов нечего.
@@ -8426,6 +8595,8 @@ def campaign_build(actions: list[dict], *, link_template: bool = False) -> dict 
             # Свой шаг мастера пропускает только маркетолог («Пропустить»): начатый следующий этап его не закрывает.
             # Старая доска одним согласованием (held) или уже созданная кампания — как раньше, закрывает.
             skippable = key in _BUILD_OPTIONAL and (key not in _BUILD_OWN_STEPS or bool(held) or board_approved or created)
+            # Названное в брифе пропускает только маркетолог — пока кампания не создана.
+            skippable = skippable and (key not in wanted or bool(held) or board_approved or created)
             state = "skipped" if skippable and later_started else "todo"
         else:
             later_started = True
@@ -8438,6 +8609,7 @@ def campaign_build(actions: list[dict], *, link_template: bool = False) -> dict 
                 "action_id": last_table.get(key),
                 # Ждёт не своего решения, а общего согласования доски.
                 "held": state == "pending" and key in held_stages,
+                **({"in_brief": True} if key in wanted else {}),
                 **({"missing_groups": ads_missing[:20]} if key == "ads" and state == "partial" else {}),
             }
         )
@@ -8668,6 +8840,12 @@ def _build_next(build: dict) -> str:
                 f"следующий шаг — «{BUILD_STAGES[key]}» (необязательный): подготовь его таблицу; если кампании он "
                 "правда не нужен, коротко скажи почему и предложи маркетологу нажать «Пропустить» — сам шаг не "
                 "пропускай и к следующему не переходи"
+            )
+        in_brief = any(s["key"] == key and s.get("in_brief") for s in build["stages"])
+        if key in _BUILD_OPTIONAL and in_brief and status[key] == "todo" and not held:
+            return (
+                f"этап «{BUILD_STAGES[key]}» назван в брифе, а таблицы ещё не было: покажи её сейчас (строки, которые "
+                "уже нашёл, — с checked). Пропустить этап может только маркетолог — сам к следующему не переходи"
             )
         if key in _BUILD_OPTIONAL:
             optional.append(f"«{BUILD_STAGES[key]}»")
@@ -9129,6 +9307,136 @@ def _need_campaign(args: dict, payload: dict) -> None:
     )
 
 
+# Бриф и группы против ТЗ маркетолога (чаты 137, 138, 149, 151): цель, площадки, оплата за конверсии, цена
+# цели и число групп, которые он назвал словами, не должны молча теряться в первой таблице.
+_TZ_NETWORK = re.compile(r"поиск\w*\s*(\+|и)\s*сет|\bрся\b|\bв сетях\b", re.I)
+_TZ_SEARCH_ONLY = re.compile(r"только\s+(на\s+)?поиск", re.I)
+_TZ_PAY_CONV = re.compile(r"оплат\w*\s+за\s+конверси|плат\w*\s+за\s+конверси|pay.for.conversion", re.I)
+_TZ_CPA = re.compile(r"\bcpa\b|\bcpl\b|цен\w*\s+(цели|конверси\w*|заявк\w*|лид\w*|регистрац\w*)", re.I)
+_TZ_REGISTRATION = re.compile(r"регистрац", re.I)
+_TZ_GROUPS = re.compile(r"(\d{1,2}|одн[уаи])\s+(рекламн\w+\s+)?групп", re.I)
+_TZ_CHECKED_HINT = (
+    "Не меняй это молча: спроси маркетолога (ask_questions), назвав оба варианта. Если он ответил, что отличие "
+    "верно, — повтори вызов с tz_checked=true."
+)
+
+
+def tz_conflicts(said: str, campaign: dict | None, goal_text: str, network: bool | None) -> list[str]:
+    """Что в брифе (stage=goals) расходится с ТЗ маркетолога, словами; [] — расхождений не видно."""
+    campaign = campaign or {}
+    strategy = campaign.get("strategy") if isinstance(campaign.get("strategy"), dict) else {}
+    out: list[str] = []
+    if strategy:
+        if _TZ_SEARCH_ONLY.search(said) and network is True:
+            out.append("в ТЗ «только поиск», а стратегия брифа показывает и в сетях")
+        elif _TZ_NETWORK.search(said) and not _TZ_SEARCH_ONLY.search(said) and network is False:
+            out.append("в ТЗ показы на поиске и в сетях, а стратегия брифа — только поиск")
+        kind = _spec_strategy_kind(strategy.get("search"))
+        if _TZ_PAY_CONV.search(said) and kind != "pay_conv":
+            out.append("в ТЗ оплата за конверсии, а стратегия брифа — другая")
+        has_cpa = any("cpa" in str(k).lower() and v not in (None, "", 0) for k, v in strategy.items()) or any(
+            isinstance(g, dict) and g.get("value_rub") not in (None, "", 0) for g in campaign.get("priority_goals") or []
+        )
+        if _TZ_CPA.search(said) and not has_cpa and kind != "manual":
+            out.append("в ТЗ названа цена цели (CPA), а в брифе её нет")
+    if _TZ_REGISTRATION.search(said) and not _TZ_REGISTRATION.search(goal_text):
+        out.append("в ТЗ цель — регистрация, а среди целей брифа её нет")
+    return out
+
+
+def tz_group_count(said: str) -> int | None:
+    """Сколько групп маркетолог назвал в ТЗ («1 группа», «3 группы»); None — не называл."""
+    found = _TZ_GROUPS.search(said)
+    if not found:
+        return None
+    word = found.group(1).lower()
+    return 1 if word.startswith("одн") else int(word)
+
+
+def _marketer_said(ctx: Context) -> str:
+    """Сообщения маркетолога в этом чате и его ответы на карточки — одним текстом."""
+    if ctx.chat_id is None:
+        return ""
+    with pool.connection() as conn:
+        said = [
+            m["content"] or ""
+            for m in conn.execute(
+                "SELECT content FROM ai_messages WHERE chat_id = %s AND role = 'user'", (ctx.chat_id,)
+            ).fetchall()
+        ]
+        cards = conn.execute(
+            "SELECT result FROM ai_actions WHERE chat_id = %s AND tool = 'ask_questions' AND status = 'done'",
+            (ctx.chat_id,),
+        ).fetchall()
+    for card in cards:
+        result = card["result"] or {}
+        said.append(str(result.get("comment") or ""))
+        said += [str(a.get("answer") or "") for a in result.get("answers") or [] if isinstance(a, dict)]
+    return "\n".join(said)
+
+
+def _tz_guard(ctx: Context, args: dict, payload: dict) -> None:
+    """Первая таблица брифа и таблица групп против ТЗ: расхождение — ошибка модели с просьбой спросить."""
+    stage = payload.get("stage")
+    if stage not in ("goals", "keywords") or _bool(args, "revise", False) or _bool(args, "tz_checked", False):
+        return
+    if ctx.chat_id is None or ctx.ws_id is None:
+        return
+    said = _marketer_said(ctx)
+    if not said.strip():
+        return
+    if stage == "goals":
+        campaign = payload.get("campaign") if isinstance(payload.get("campaign"), dict) else None
+        if campaign is None:
+            return
+        rows = payload.get("rows") or []
+        goal_text = " ".join(" ".join(str(c or "") for c in r.get("cells") or []) for r in rows if r.get("checked"))
+        network = _spec_network(ctx, campaign) if isinstance(campaign.get("strategy"), dict) else None
+        conflicts = tz_conflicts(said, campaign, goal_text, network)
+        if conflicts:
+            raise YandexError("args", "Бриф расходится с ТЗ маркетолога: " + "; ".join(conflicts) + ". " + _TZ_CHECKED_HINT)
+        return
+    want = tz_group_count(said)
+    if want is None:
+        return
+    build, _created = _chat_build(ctx)
+    if not _build_open(build):
+        return
+    names = {g["name"] for g in build["groups"]} | {r.get("section") or NO_GROUP for r in payload.get("rows") or []}
+    if len(names) != want:
+        raise YandexError(
+            "args",
+            f"В ТЗ {_count(want, 'группа', 'группы', 'групп')}, а на доске с этой таблицей будет {len(names)}. "
+            "Если так лучше — объясни маркетологу почему. " + _TZ_CHECKED_HINT,
+        )
+
+
+def _check_ad_counts(build: dict, rows: list[dict]) -> None:
+    """Таблица объявлений против числа заголовков и текстов из ТЗ (чаты 142, 144: 1 и 1 вместо 7 и 3): вместе с
+    уже согласованными строками группы должно хватать — иначе ошибка с тем, сколько дописать."""
+    req = build.get("requirements") or {}
+    if not (req.get("titles") or req.get("texts")):
+        return
+    groups = {g["name"]: g for g in build["groups"]}
+    short: list[str] = []
+    for name in dict.fromkeys(r["section"] or NO_GROUP for r in rows):
+        group = groups.get(name)
+        for kind, key, word in (("title", "titles", "заголовков"), ("text", "texts", "текстов")):
+            need = req.get(key)
+            if not need:
+                continue
+            have = {_item_key(i["text"]) for i in _checked(group[key])} if group else set()
+            have |= {_item_key(r["cells"][0]) for r in rows if (r["section"] or NO_GROUP) == name and r["kind"] == kind and r["checked"] and r["cells"]}
+            if len(have) < need:
+                short.append(f"«{name}» — {word} {len(have)} из {need}")
+    if short:
+        raise YandexError(
+            "args",
+            "По ТЗ в каждой группе нужно больше строк: " + _preview(short, 6)
+            + ". Допиши недостающие заголовки и тексты в эту же таблицу — сразу полным набором.",
+        )
+
+
 def _table_guard(ctx: Context, args: dict, payload: dict) -> dict | None:
     """Таблица этапа сборки против того, что сервис уже помнит.
 
@@ -9205,8 +9513,17 @@ def _table_guard(ctx: Context, args: dict, payload: dict) -> dict | None:
         _check_ad_sections(build, rows, stage)
     if stage == "extras":
         _check_extra_sections(build, rows)
+    if stage in ("ads", "extras"):
+        words = standing_bans(ctx)
+        words += [w for w in (build.get("requirements") or {}).get("banned_words") or [] if w not in words]
+        texts = [c for r in rows if r["checked"] for c in r["cells"] if c and not _URL_CELL_RE.match(str(c))]
+        hits = _banned_hits(words, list(dict.fromkeys(texts))) if words else []
+        if hits:
+            raise _ban_error(hits)
     if _bool(args, "revise", False):
         return None
+    if stage == "ads":
+        _check_ad_counts(build, rows)
     status = {s["key"]: s["status"] for s in build["stages"]}
     if stage == "goals" and status.get(stage) != "done" and not (build.get("campaign") or {}).get("name"):
         _need_campaign(args, payload)
@@ -14017,6 +14334,55 @@ def _tool_error(exc: YandexError, name: str = "") -> str:
     return ai.user_error(exc)
 
 
+# Один и тот же вызов чтения с теми же аргументами — не больше MAX_SAME_READ раз за ход, пока между ними нет
+# действий (чат 132: get_signals ×8, get_build больше 10 раз). Ответ выше в разговоре — тот же.
+MAX_SAME_READ = 2
+_REPEATED_READ = {
+    "ok": False,
+    "error": "Этот вызов с теми же аргументами в этом ходе уже был — данные не изменились, результат выше. "
+    "Используй его или измени аргументы (другая кампания, период, страница ответа).",
+}
+
+
+def clamp_period(args: dict) -> tuple[dict, str]:
+    """Период длиннее 366 дней («за всё время» = с 2000-01-01, чат 135: 13 неудачных вызовов) → последние 366 дней
+    и пометка для модели; остальное — как есть."""
+    from datetime import date, timedelta
+
+    from app.analytics import MAX_RANGE_DAYS
+
+    raw_from, raw_to = args.get("date_from"), args.get("date_to")
+    if not raw_from:
+        return args, ""
+    try:
+        d_to = date.fromisoformat(str(raw_to)) if raw_to else today_msk() - timedelta(days=1)
+        d_from = date.fromisoformat(str(raw_from))
+    except ValueError:
+        return args, ""
+    if d_from > d_to or (d_to - d_from).days + 1 <= MAX_RANGE_DAYS:
+        return args, ""
+    start = d_to - timedelta(days=MAX_RANGE_DAYS - 1)
+    note = (
+        f"Отчёт за период не длиннее {MAX_RANGE_DAYS} дней: вместо {d_from:%d.%m.%Y}–{d_to:%d.%m.%Y} показаны "
+        f"{start:%d.%m.%Y}–{d_to:%d.%m.%Y}. Скажи маркетологу, что данные за последний год; более ранний год — "
+        "отдельным запросом с его датами."
+    )
+    return {**args, "date_from": start.isoformat(), "date_to": d_to.isoformat()}, note
+
+
+def _repeated_read(ctx, name: str, args: dict) -> bool:
+    """Считает вызовы чтения за ход; любое действие (карточка, изменение) обнуляет счёт — данные могли измениться."""
+    calls = getattr(ctx, "_read_calls", None)
+    if calls is None:
+        calls = ctx._read_calls = {}
+    if name not in READ_TOOLS:
+        calls.clear()
+        return False
+    key = (name, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str))
+    calls[key] = calls.get(key, 0) + 1
+    return calls[key] > MAX_SAME_READ
+
+
 def _handle_call(ctx: Context, chat_id: int, message_id: int, call: dict) -> int:
     """Выполняет вызов инструмента; возвращает 1, если действие ждёт согласования."""
     name = call["name"]
@@ -14033,6 +14399,8 @@ def _handle_call(ctx: Context, chat_id: int, message_id: int, call: dict) -> int
     except ValueError:
         return reply({"ok": False, "error": "Аргументы должны быть JSON-объектом"})
     args = _normalize_call(name, args)
+    if name not in READ_TOOLS:
+        _repeated_read(ctx, name, args)
 
     if name == SHOW_TOOL:
         try:
@@ -14076,8 +14444,14 @@ def _handle_call(ctx: Context, chat_id: int, message_id: int, call: dict) -> int
         )
 
     if name in READ_TOOLS:
+        if _repeated_read(ctx, name, args):
+            return reply(_REPEATED_READ)
         try:
-            return reply(_read(ctx, name, args))
+            args, period_note = clamp_period(args)
+            result = _read(ctx, name, args)
+            if period_note and isinstance(result, dict):
+                result = {**result, "period_note": period_note}
+            return reply(result)
         except YandexError as exc:
             return reply({"ok": False, "error": _tool_error(exc, name)})
         except Exception:
@@ -14088,6 +14462,8 @@ def _handle_call(ctx: Context, chat_id: int, message_id: int, call: dict) -> int
         try:
             payload = ASK_TOOLS[name](ctx, args)
             # Таблица, которая повторяет согласованное, до маркетолога не доходит.
+            if name == "propose_items":
+                _tz_guard(ctx, args, payload)
             repeated = _table_guard(ctx, args, payload) if name == "propose_items" else None
         except YandexError as exc:
             return reply({"ok": False, "error": _tool_error(exc, name)})
@@ -14126,6 +14502,7 @@ def _handle_call(ctx: Context, chat_id: int, message_id: int, call: dict) -> int
         if name == "create_campaign":
             _create_guard(target, args)
         # В карточку идут адреса, которые реально уйдут в Директ; чужой ref — сначала вопрос маркетологу.
+        _ban_guard(target, name, args)
         args, link_card = _link_guard(target, name, args)
         plan = prepare(target, args)
     except YandexError as exc:
