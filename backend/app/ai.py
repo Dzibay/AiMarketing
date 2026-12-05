@@ -79,6 +79,49 @@ CHARS_PER_TOKEN = 2.5
 # это — для оценки, когда usage нет, и для калибровки символов на токен.
 IMAGE_TOKENS = 1600
 PRICE_MAX = 1_000_000
+# Окно контекста по названию модели, когда у класса оно не задано: первое совпадение подстроки (без регистра).
+# Нет совпадения — DEFAULT_CONTEXT_WINDOW. Точное окно админ задаёт у класса.
+CONTEXT_WINDOWS = (
+    ("claude", 200_000),
+    ("gpt-4.1", 1_000_000),
+    ("gpt-5", 400_000),
+    ("gpt-4o", 128_000),
+    ("o3", 200_000),
+    ("o4", 200_000),
+    ("gemini", 1_000_000),
+    ("yandexgpt", 32_000),
+    ("deepseek", 128_000),
+    ("qwen", 128_000),
+)
+DEFAULT_CONTEXT_WINDOW = 128_000
+CONTEXT_WINDOW_MIN = 4_000
+CONTEXT_WINDOW_MAX = 10_000_000
+
+
+def context_window(model_name: str, override: int | None = None) -> int:
+    """Окно контекста модели в токенах: заданное у класса, иначе по названию."""
+    if override:
+        return int(override)
+    name = (model_name or "").lower()
+    for part, window in CONTEXT_WINDOWS:
+        if part in name:
+            return window
+    return DEFAULT_CONTEXT_WINDOW
+
+
+def _window_field(value, what: str) -> int | None:
+    """Окно контекста из формы: пусто — по названию модели (None), иначе целое в допустимых границах."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    try:
+        number = int(float(str(value).replace(" ", "").replace(",", ".")))
+    except ValueError as exc:
+        raise YandexError("ai-class", f"{what} — число токенов") from exc
+    if not CONTEXT_WINDOW_MIN <= number <= CONTEXT_WINDOW_MAX:
+        raise YandexError(
+            "ai-class", f"{what} — от {CONTEXT_WINDOW_MIN:,} до {CONTEXT_WINDOW_MAX:,} токенов".replace(",", " ")
+        )
+    return number
 NOT_CONFIGURED = "ИИ временно недоступен: администратор ещё не подключил модель. Напишите в поддержку"
 NO_VISION = "Подключённые модели не видят картинки — отметьте их «В объявления» или уберите"
 
@@ -136,6 +179,9 @@ def _class_public(row: dict) -> dict:
         "cost_cache": _num(row.get("cost_cache")),
         "enabled": bool(row.get("enabled")),
         "vision": bool(row.get("vision")),
+        # Окно контекста: context_window — заданное админом (None — по названию), auto — каким будет без него.
+        "context_window": row.get("context_window"),
+        "context_window_auto": context_window(row.get("model") or ""),
         "dots": CLASS_DOTS.get(row["id"], 2),
         "reserves": [
             {
@@ -285,6 +331,10 @@ def _save_classes(conn, classes: list[dict]) -> None:
         cost_cache = amount(item.get("cost_cache"), f"{name}: себестоимость кэша, ₽", digits=2)
         enabled = bool(item.get("enabled"))
         vision = bool(item.get("vision"))
+        if "context_window" in item:
+            window = _window_field(item.get("context_window"), f"{name}: окно контекста")
+        else:  # форма без поля — прежнее остаётся
+            window = known[cid].get("context_window")
         for a, b, what in ((units_in, units_out, "цены в единицах"), (cost_in, cost_out, "себестоимости")):
             if (a is None) != (b is None):
                 raise YandexError("ai-price", f"{name}: укажите обе {what} — за вход и за выход")
@@ -298,11 +348,11 @@ def _save_classes(conn, classes: list[dict]) -> None:
             """
             UPDATE ai_model_classes SET name = %s, model = %s, units_in = %s, units_out = %s, cost_in = %s,
                    cost_out = %s, units_cache = %s, cost_cache = %s, enabled = %s, vision = %s, reserves = %s,
-                   updated_at = NOW()
+                   context_window = %s, updated_at = NOW()
             WHERE id = %s
             """,
             (name, model, units_in, units_out, cost_in, cost_out, units_cache, cost_cache, enabled, vision,
-             json.dumps(reserves), cid),
+             json.dumps(reserves), window, cid),
         )
 
 
@@ -508,6 +558,10 @@ def load_config(
         "model_class": cls["id"],
         "class_name": cls["name"],
         "model_name": model_name,
+        # Окно класса — только для его основной модели: у резервной и запасной — своё, по названию.
+        "context_window": context_window(
+            model_name, cls.get("context_window") if model_name == cls["model"] else None
+        ),
         "units_in": cls["units_in"],
         "units_out": cls["units_out"],
         "cost_in": cls["cost_in"],

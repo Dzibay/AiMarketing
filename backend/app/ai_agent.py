@@ -7230,6 +7230,7 @@ def _chat_out(row: dict) -> dict:
         "model_class": row.get("model_class") or "",
         "pinned": row.get("pinned_at") is not None,
         "archived": row.get("archived_at") is not None,
+        "context": context_out(row.get("context")),
     }
 
 
@@ -13651,6 +13652,72 @@ def _history(
     return out + board_notes(None)
 
 
+# --- Заполненность контекста («Память разговора» в строке ввода) ------------------------------------
+# После каждого вызова модели — замер в ai_chats.context: сколько токенов ушло и из чего запрос состоит.
+# Части считаются по знакам и приводятся к токенам провайдера. Пользователю — только проценты.
+
+CONTEXT_PARTS = ("base", "board", "talk", "data", "images")
+
+
+def _content_chars(content) -> tuple[int, int]:
+    """(знаков текста, картинок) в content сообщения."""
+    if isinstance(content, list):
+        text = sum(len(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+        images = sum(1 for p in content if isinstance(p, dict) and p.get("type") == "image_url")
+        return text, images
+    return len(content or "") if isinstance(content, str) else 0, 0
+
+
+def context_meter(messages: list[dict], tools: list[dict] | None, tokens: int, window: int, tail: int = 0) -> dict:
+    """Замер запроса: base — правила и инструменты (системное сообщение и описания инструментов), board — сводка
+    сборки и служебные записки в конце запроса (tail последних сообщений), talk — переписка, data — ответы
+    инструментов, images — картинки. → {tokens, window, parts: {часть: токенов}, at}."""
+    chars = dict.fromkeys(CONTEXT_PARTS, 0)
+    chars["base"] = len(json.dumps(tools, ensure_ascii=False)) if tools else 0
+    body = messages[: len(messages) - tail] if tail else messages
+    for i, m in enumerate(messages):
+        text, images = _content_chars(m.get("content"))
+        chars["images"] += math.ceil(images * ai.IMAGE_TOKENS * ai.CHARS_PER_TOKEN)
+        if m.get("role") == "system":
+            chars["base"] += text
+        elif i >= len(body):
+            chars["board"] += text
+        elif m.get("role") == "tool":
+            chars["data"] += text
+        else:
+            calls = m.get("tool_calls") or []
+            chars["talk"] += text + sum(len(json.dumps(c, ensure_ascii=False)) for c in calls)
+    total = sum(chars.values()) or 1
+    tokens = max(int(tokens or 0), 0)
+    return {
+        "tokens": tokens,
+        "window": int(window or ai.DEFAULT_CONTEXT_WINDOW),
+        "parts": {k: round(tokens * v / total) for k, v in chars.items()},
+        "at": _iso(datetime.now(timezone.utc)),
+    }
+
+
+def context_out(raw) -> dict | None:
+    """Замер для пользователя: проценты окна вместо токенов. None — замера ещё нет."""
+    if not isinstance(raw, dict) or not raw.get("window") or not raw.get("tokens"):
+        return None
+    window = float(raw["window"])
+    parts = raw.get("parts") if isinstance(raw.get("parts"), dict) else {}
+    return {
+        "pct": min(100, round(100 * float(raw["tokens"]) / window)),
+        "parts": {k: min(100, round(100 * float(parts.get(k) or 0) / window, 1)) for k in CONTEXT_PARTS},
+        "at": raw.get("at"),
+    }
+
+
+def _save_context(chat_id: int, meter: dict) -> None:
+    try:
+        with pool.connection() as conn:
+            conn.execute("UPDATE ai_chats SET context = %s WHERE id = %s", (Jsonb(meter), chat_id))
+    except Exception:  # замер — для индикатора: ход из-за него не падает
+        log.warning("Замер контекста чата %s не записан", chat_id, exc_info=True)
+
+
 def _set_status(chat_id: int, status: str, error: str = "") -> None:
     with pool.connection() as conn:
         conn.execute(
@@ -14895,6 +14962,10 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
             if reply.get("fallback"):
                 # Выбранная модель недоступна у провайдера — ход доводит запасная.
                 cfg = reply["fallback"]
+            used = (reply.get("usage") or {}).get("tokens_in") or request[0]
+            _save_context(
+                chat_id, context_meter(messages, tools, used, cfg.get("context_window") or 0, tail=len(tail))
+            )
             calls = [c for c in reply["tool_calls"] if c.get("name")]
             # Подсказки — только у итогового ответа: рядом с другими вызовами ход ещё не закончен.
             followups = _followups(calls)

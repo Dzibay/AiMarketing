@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Макет «Память разговора» — индикатор контекста</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+/* Токены — как в frontend/src/styles/tokens.css */
+:root {
+  --bg: #f4f4f1; --surface: #fff; --surface-2: #f7f7f4; --surface-3: #ecece8;
+  --ink: #141413; --ink-2: #3a3a36; --muted: #5c5c57; --faint: #6b6b65;
+  --line: rgba(20,20,19,.1); --line-2: rgba(20,20,19,.17);
+  --lime: #c6f04a; --lime-soft: #eef8cf; --on-lime: #141413;
+  --warn: #875d00; --warn-fill: #d79a2b; --warn-soft: rgba(215,154,43,.16);
+  --danger: #c0392b; --danger-soft: rgba(192,57,43,.09);
+  --c-blue: #4a7bd0; --c-amber: #c98a1a; --c-teal: #2a9d8f;
+  --shadow: 0 1px 2px rgba(20,20,19,.04), 0 8px 24px rgba(20,20,19,.06);
+  --shadow-pop: 0 4px 10px rgba(20,20,19,.06), 0 24px 60px rgba(20,20,19,.16);
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 'Manrope', system-ui, sans-serif; }
+[hidden] { display: none !important; }
+button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; padding: 0; }
+
+/* Панель макета (не часть продукта) */
+.demo { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px; padding: 10px 20px; background: #17181a; color: #c9ccd1; font-size: 13px; }
+.demo strong { color: #fff; }
+.demo label { display: inline-flex; align-items: center; gap: 8px; }
+.demo input[type=range] { width: 180px; accent-color: var(--lime); }
+.demo output { min-width: 3ch; color: #fff; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+.page { max-width: 860px; margin: 0 auto; padding: 460px 20px 40px; }
+
+/* Лента */
+.feed { display: flex; flex-direction: column; gap: 18px; padding-bottom: 24px; }
+.msg-user { align-self: flex-end; max-width: 75%; padding: 10px 14px; border-radius: 18px 18px 6px 18px; background: var(--surface-3); }
+.msg-ai { max-width: 92%; color: var(--ink-2); }
+.msg-ai b { color: var(--ink); }
+
+/* Разделитель сжатия */
+.squeeze { display: grid; gap: 10px; }
+.squeeze__line { display: flex; align-items: center; gap: 12px; color: var(--faint); font-size: 12.5px; }
+.squeeze__line::before, .squeeze__line::after { content: ""; flex: 1; height: 1px; background: repeating-linear-gradient(90deg, var(--line-2) 0 4px, transparent 4px 8px); }
+.squeeze__btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); font-weight: 600; color: var(--ink-2); }
+.squeeze__btn:hover { border-color: var(--line-2); }
+.squeeze__btn .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--lime); box-shadow: 0 0 0 2px var(--lime-soft); }
+.squeeze__btn svg { transition: transform .2s; }
+.squeeze.is-open .squeeze__btn svg { transform: rotate(180deg); }
+.squeeze__body { display: none; padding: 14px 16px; border-radius: 14px; background: var(--surface); border: 1px solid var(--line); font-size: 13.5px; }
+.squeeze.is-open .squeeze__body { display: block; }
+.squeeze__body h4 { margin: 10px 0 2px; font-size: 11.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--faint); }
+.squeeze__body h4:first-child { margin-top: 0; }
+.squeeze__body ul { margin: 0; padding-left: 18px; color: var(--ink-2); }
+.squeeze__foot { margin-top: 10px; color: var(--faint); font-size: 12.5px; }
+
+/* Строка ввода */
+.composer { position: relative; padding: 12px 12px 10px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 20px; box-shadow: var(--shadow); }
+.composer textarea { display: block; width: 100%; padding: 2px 0 8px; border: 0; outline: 0; background: none; resize: none; font: inherit; font-size: 15px; }
+.composer__row { display: flex; align-items: center; gap: 8px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; background: var(--surface-2); font-weight: 600; font-size: 13px; color: var(--ink-2); }
+.icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; color: var(--muted); }
+.icon:hover { background: var(--surface-2); }
+.send { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: var(--ink); color: #fff; }
+.spacer { margin-left: auto; }
+
+/* Кольцо */
+.meter { position: relative; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 50%; transition: opacity .25s, transform .25s; }
+.meter:hover, .meter[aria-expanded=true] { background: var(--surface-2); }
+.meter[hidden] { display: grid !important; opacity: 0; transform: scale(.6); pointer-events: none; }
+.meter svg { transform: rotate(-90deg); }
+.meter .track { stroke: var(--surface-3); }
+.meter .fill { stroke: var(--lime); stroke-linecap: round; transition: stroke-dashoffset .5s cubic-bezier(.2,.8,.2,1), stroke .3s; }
+.meter.is-warn .fill { stroke: var(--warn-fill); }
+.meter.is-bad .fill { stroke: var(--danger); }
+.meter.is-bad::after { content: ""; position: absolute; inset: 4px; border-radius: 50%; animation: pulse 2.2s ease-out infinite; }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(192,57,43,.35); } 70%, 100% { box-shadow: 0 0 0 8px rgba(192,57,43,0); } }
+.meter__tip { position: absolute; bottom: calc(100% + 8px); right: -6px; padding: 5px 9px; border-radius: 8px; background: var(--ink); color: #fff; font-size: 12px; font-weight: 600; white-space: nowrap; opacity: 0; transform: translateY(4px); transition: .15s; pointer-events: none; }
+.meter:hover .meter__tip { opacity: 1; transform: none; }
+.meter[aria-expanded=true] .meter__tip { opacity: 0; }
+
+/* Поповер */
+.pop { z-index: 5; position: absolute; right: 8px; bottom: calc(100% + 10px); width: 360px; padding: 16px; border-radius: 18px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-pop); display: none; }
+.pop.is-open { display: block; animation: rise .18s ease-out; }
+@keyframes rise { from { opacity: 0; transform: translateY(6px); } }
+.pop__head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.pop__head h3 { margin: 0; font-size: 15px; font-weight: 800; }
+.pop__pct { font-size: 26px; font-weight: 800; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.pop__pct small { font-size: 13px; font-weight: 600; color: var(--faint); }
+.pop__state { margin: 2px 0 12px; color: var(--muted); font-size: 13px; }
+.bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: var(--surface-3); }
+.bar i { display: block; height: 100%; transition: width .5s cubic-bezier(.2,.8,.2,1); }
+.bar i + i { box-shadow: inset 2px 0 0 var(--surface); }
+.legend { display: grid; grid-template-columns: 1fr auto; gap: 5px 12px; margin: 12px 0 0; font-size: 13px; }
+.legend dt { display: flex; align-items: center; gap: 8px; color: var(--ink-2); }
+.legend dt i { width: 9px; height: 9px; border-radius: 3px; }
+.legend dd { margin: 0; color: var(--faint); font-variant-numeric: tabular-nums; text-align: right; }
+.pop__memo { display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; padding: 10px 12px; border-radius: 12px; background: var(--surface-2); font-size: 13px; color: var(--ink-2); }
+.pop__memo a { color: var(--ink); font-weight: 700; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.pop__hint { margin-top: 10px; padding: 10px 12px; border-radius: 12px; background: var(--warn-soft); font-size: 13px; color: var(--ink-2); }
+.pop__hint b { color: var(--warn); }
+.pop__btns { display: flex; gap: 8px; margin-top: 14px; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 34px; padding: 0 14px; border-radius: 999px; font-weight: 700; font-size: 13px; }
+.btn--accent { background: var(--lime); color: var(--on-lime); }
+.btn--ghost { border: 1px solid var(--line-2); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.is-busy { position: relative; color: transparent; }
+.btn.is-busy::after { content: ""; position: absolute; width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--on-lime); border-right-color: transparent; animation: spin .7s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.notes { margin-top: 36px; padding: 16px 18px; border-radius: 14px; border: 1px dashed var(--line-2); color: var(--muted); font-size: 13px; }
+.notes h2 { margin: 0 0 6px; font-size: 14px; color: var(--ink); }
+.notes ul { margin: 0; padding-left: 18px; }
+</style>
+</head>
+<body>
+
+<div class="demo">
+  <strong>Макет: память разговора</strong>
+  <label>Заполнено <input id="lvl" type="range" min="5" max="98" value="64"><output id="lvlOut">64</output>%</label>
+  <label><input id="expert" type="checkbox"> Экспертный режим (кольцо видно всегда)</label>
+  <label><input id="sq" type="checkbox" checked> Было сжатие</label>
+</div>
+
+<main class="page">
+  <section class="feed" aria-label="Переписка">
+    <div class="squeeze" id="squeeze">
+      <div class="squeeze__line">
+        <button class="squeeze__btn" id="squeezeBtn" aria-expanded="false">
+          <span class="dot"></span> Раньше — сводкой · ИИ помнит главное
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+      </div>
+      <div class="squeeze__body">
+        <h4>Цель</h4>
+        <ul><li>Поисковая кампания «Ремонт iPhone — Москва», 3 группы по ТЗ, CPA до 900 ₽.</li></ul>
+        <h4>Решили и сделали</h4>
+        <ul><li>Бриф и цели согласованы 02.12; ключевые фразы — 46 в трёх группах.</li><li>Минус-слова: «бесплатно», «своими руками», «запчасти оптом».</li></ul>
+        <h4>Отклонено</h4>
+        <ul><li>Показы в сетях — «только поиск, сети потом отдельно».</li></ul>
+        <h4>Открыто</h4>
+        <ul><li>Картинки для объявлений: маркетолог пришлёт свои.</li></ul>
+        <p class="squeeze__foot">Сводка сообщений 1–58 · сделана 14:32. Что-то не так — напишите, ИИ поправит.</p>
+      </div>
+    </div>
+
+    <div class="msg-user">Давай объявления для группы «Замена экрана», 3 заголовка и 2 текста</div>
+    <div class="msg-ai">Собрал объявления для группы <b>«Замена экрана»</b>: три заголовка и два текста, без запрещённых слов. Проверьте таблицу — после «Дальше» перейдём к расширениям.</div>
+    <div class="msg-user">Ок, дальше</div>
+  </section>
+
+  <form class="composer" onsubmit="return false">
+    <textarea rows="1" placeholder="Напишите, что сделать…"></textarea>
+    <div class="composer__row">
+      <span class="chip">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m3 17 2 2 4-4M3 7l2 2 4-4M13 6h8M13 12h8M13 18h8"/></svg>
+        Задачи
+      </span>
+      <span class="icon" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>
+      </span>
+      <span class="spacer"></span>
+
+      <button type="button" class="meter" id="meter" aria-haspopup="dialog" aria-expanded="false" aria-label="Память разговора">
+        <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+          <circle class="track" cx="10" cy="10" r="7.5" fill="none" stroke-width="3"/>
+          <circle class="fill" id="ring" cx="10" cy="10" r="7.5" fill="none" stroke-width="3" stroke-dasharray="47.12" stroke-dashoffset="47.12"/>
+        </svg>
+        <span class="meter__tip" id="tip">Память чата заполнена на 64%</span>
+      </button>
+      <button type="submit" class="send" aria-label="Отправить">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+      </button>
+    </div>
+
+    <div class="pop" id="pop" role="dialog" aria-label="Память разговора">
+      <div class="pop__head">
+        <h3>Память разговора</h3>
+        <span class="pop__pct" id="popPct">64<small>%</small></span>
+      </div>
+      <p class="pop__state" id="popState">ИИ помнит этот разговор и всё нужное для работы</p>
+      <div class="bar" id="bar"></div>
+      <dl class="legend" id="legend"></dl>
+      <div class="pop__memo" id="memo">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex:none;margin-top:2px"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span id="memoText"></span>
+      </div>
+      <div class="pop__hint" id="hint" hidden>
+        <b>Почти заполнено.</b> Тема сменилась? Начните новый чат — ИИ возьмёт итоги этого и ссылку на него.
+      </div>
+      <div class="pop__btns">
+        <button type="button" class="btn btn--accent" id="squeezeNow">Сжать сейчас</button>
+        <button type="button" class="btn btn--ghost" id="newChat" hidden>Новый чат с итогами</button>
+      </div>
+    </div>
+  </form>
+
+  <aside class="notes">
+    <h2>Что показано</h2>
+    <ul>
+      <li>Кольцо слева от отправки: лайм до 70%, жёлтое 70–90%, красное с пульсом от 90%. В простом режиме появляется от 50%.</li>
+      <li>Клик — «Память разговора»: из чего состоит, было ли сжатие, «Сжать сейчас», от 85% — «Новый чат с итогами».</li>
+      <li>Токенов и денег нет — только проценты: пользователю видны лишь абстрактные единицы тарифа.</li>
+      <li>Разделитель в ленте — место сжатия; раскрывается в текст сводки.</li>
+    </ul>
+  </aside>
+</main>
+
+<script>
+const PARTS = [
+  { key: 'base', label: 'Правила и инструменты', color: '#141413', share: .52 },
+  { key: 'project', label: 'Проект и сборка', color: '#4a7bd0', share: .14 },
+  { key: 'talk', label: 'Переписка', color: '#2a9d8f', share: .12 },
+  { key: 'data', label: 'Данные из Директа', color: '#c98a1a', share: .19 },
+  { key: 'images', label: 'Картинки', color: '#9b9b94', share: .03 },
+];
+const C = 2 * Math.PI * 7.5;
+const $ = (id) => document.getElementById(id);
+const meter = $('meter'), pop = $('pop');
+let squeezed = true;
+
+function render() {
+  const pct = +$('lvl').value;
+  $('lvlOut').textContent = pct;
+  $('ring').style.strokeDashoffset = C * (1 - pct / 100);
+  meter.classList.toggle('is-warn', pct >= 70 && pct < 90);
+  meter.classList.toggle('is-bad', pct >= 90);
+  meter.hidden = !$('expert').checked && pct < 50;
+  $('tip').textContent = `Память чата заполнена на ${pct}%`;
+  $('popPct').innerHTML = `${pct}<small>%</small>`;
+  $('popState').textContent = pct >= 90
+    ? 'Места почти не осталось — ИИ сожмёт начало разговора после этого ответа'
+    : pct >= 70 ? 'Скоро ИИ сожмёт начало разговора в сводку — главное сохранится'
+    : 'ИИ помнит этот разговор и всё нужное для работы';
+  $('bar').innerHTML = PARTS.map((p) => `<i style="width:${p.share * pct}%;background:${p.color}"></i>`).join('');
+  $('legend').innerHTML = PARTS.map((p) => `<dt><i style="background:${p.color}"></i>${p.label}</dt><dd>${Math.round(p.share * pct)}%</dd>`).join('');
+  squeezed = $('sq').checked;
+  $('squeeze').hidden = !squeezed;
+  $('memoText').innerHTML = squeezed
+    ? 'Начало разговора сжато в сводку · 14:32 · <a id="seeSummary">Посмотреть</a>'
+    : 'ИИ помнит весь разговор целиком';
+  const see = $('seeSummary');
+  if (see) see.onclick = () => { closePop(); $('squeeze').classList.add('is-open'); $('squeeze').scrollIntoView({ behavior: 'smooth' }); };
+  $('squeezeNow').disabled = pct < 40;
+  $('hint').hidden = pct < 85;
+  $('newChat').hidden = pct < 85;
+}
+function closePop() { pop.classList.remove('is-open'); meter.setAttribute('aria-expanded', 'false'); }
+meter.onclick = (e) => { e.stopPropagation(); const open = !pop.classList.contains('is-open'); pop.classList.toggle('is-open', open); meter.setAttribute('aria-expanded', open); };
+pop.onclick = (e) => e.stopPropagation();
+document.addEventListener('click', closePop);
+document.addEventListener('keydown', (e) => e.key === 'Escape' && closePop());
+$('squeezeBtn').onclick = () => { const s = $('squeeze'); s.classList.toggle('is-open'); $('squeezeBtn').setAttribute('aria-expanded', s.classList.contains('is-open')); };
+$('squeezeNow').onclick = (e) => {
+  const b = e.currentTarget; b.classList.add('is-busy');
+  setTimeout(() => { b.classList.remove('is-busy'); $('sq').checked = true; $('lvl').value = Math.max(28, Math.round($('lvl').value * .45)); render(); }, 1100);
+};
+['lvl', 'expert', 'sq'].forEach((id) => $(id).addEventListener('input', render));
+render();
+</script>
+</body>
+</html>

@@ -197,6 +197,7 @@
         @change="chooseModel"
       />
       <span class="composer__tip">{{ composerTip }}</span>
+      <ContextMeter :context="chat?.context" />
       <button
         class="composer__send"
         type="submit"
@@ -223,6 +224,7 @@ import { shrinkImage } from '../../utils/image'
 import UiMenu from '../ui/UiMenu.vue'
 import UiMenuItem from '../ui/UiMenuItem.vue'
 import UiSelect from '../ui/UiSelect.vue'
+import ContextMeter from './ContextMeter.vue'
 import MentionPicker from './MentionPicker.vue'
 import PromptPicker from './PromptPicker.vue'
 
@@ -248,6 +250,7 @@ const CLIP_TIP = 'Приложить картинку — или вставьт�
 const touch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches
 
 const {
+  chat,
   general,
   panel,
   ws,

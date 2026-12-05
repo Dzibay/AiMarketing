@@ -59,6 +59,7 @@
               <th>Название в чате</th>
               <th>Модель</th>
               <th>Зрение</th>
+              <th class="num" v-tip="'Сколько тысяч токенов модель принимает за раз. Пусто — по названию модели'">Окно, тыс.</th>
               <th class="num">Ед. · вход</th>
               <th class="num">Ед. · кэш</th>
               <th class="num">Ед. · выход</th>
@@ -78,6 +79,17 @@
                 <input v-model.trim="c.model" type="text" :placeholder="defaultModel" autocomplete="off" aria-label="Модель" />
               </td>
               <td><UiCheckbox v-model="c.vision" :aria-label="`Модель класса «${c.name}» видит картинки`" /></td>
+              <td class="num">
+                <input
+                  v-model="c.window_k"
+                  type="number"
+                  min="4"
+                  step="1"
+                  inputmode="numeric"
+                  :placeholder="String(Math.round((c.context_window_auto || 0) / 1000))"
+                  :aria-label="`Окно контекста класса «${c.name}», тысяч токенов`"
+                />
+              </td>
               <td v-for="f in PRICE_FIELDS" :key="f" class="num">
                 <input v-model="c[f]" type="number" min="0" step="any" inputmode="decimal" placeholder="—" :aria-label="f" />
               </td>
@@ -376,6 +388,7 @@ function fillAi(data) {
   aiForm.classes = (data.classes || []).map((c) => ({
     ...c,
     ...Object.fromEntries(PRICE_FIELDS.map((f) => [f, blank(c[f])])),
+    window_k: c.context_window ? Math.round(c.context_window / 1000) : '',
     reserves: (c.reserves || []).map((r) => ({ ...r, ...Object.fromEntries(RESERVE_COST_FIELDS.map((f) => [f, blank(r[f])])) })),
   }))
   aiForm.task_classes = { ...(data.task_classes || {}) }
@@ -399,6 +412,7 @@ async function saveAi() {
           model: c.model,
           enabled: c.enabled,
           vision: !!c.vision,
+          context_window: c.window_k === '' || c.window_k == null ? null : Math.round(Number(c.window_k) * 1000),
           ...Object.fromEntries(PRICE_FIELDS.map((f) => [f, money(c[f])])),
           reserves: c.reserves
             .filter((r) => r.model)

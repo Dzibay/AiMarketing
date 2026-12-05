@@ -3365,3 +3365,200 @@ html.has-aip-dock .toast-host {
     animation: none;
   }
 }
+
+/* ===================== Память разговора: кольцо заполненности контекста (chat/ContextMeter.vue) ===================== */
+.ctxmeter {
+  position: relative;
+  flex: none;
+}
+
+.ctxmeter__ring {
+  appearance: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+}
+
+.ctxmeter__ring:hover,
+.ctxmeter__ring[aria-expanded='true'] {
+  background: var(--surface-3);
+}
+
+.ctxmeter__ring svg {
+  width: 18px;
+  height: 18px;
+  transform: rotate(-90deg);
+}
+
+.ctxmeter__track,
+.ctxmeter__fill {
+  fill: none;
+  stroke-width: 3;
+}
+
+.ctxmeter__track {
+  stroke: var(--surface-3);
+}
+
+.ctxmeter__fill {
+  stroke: var(--ink);
+  stroke-linecap: round;
+  transition: stroke-dasharray 0.4s ease;
+}
+
+.ctxmeter.is-ok .ctxmeter__fill {
+  stroke: color-mix(in srgb, var(--lime) 55%, var(--ink));
+}
+
+.ctxmeter.is-warn .ctxmeter__fill {
+  stroke: var(--warn);
+}
+
+.ctxmeter.is-danger .ctxmeter__fill {
+  stroke: var(--danger);
+}
+
+.ctxmeter.is-danger .ctxmeter__ring svg {
+  animation: ctxmeter-pulse 2s ease-in-out infinite;
+}
+
+@keyframes ctxmeter-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.ctxmeter__pop {
+  position: absolute;
+  right: -40px;
+  bottom: calc(100% + 10px);
+  z-index: 30;
+  width: 300px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+  font-size: 13px;
+}
+
+.ctxmeter__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ctxmeter__title {
+  font-weight: 700;
+}
+
+.ctxmeter__pct {
+  font-size: 22px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.ctxmeter.is-warn .ctxmeter__pct {
+  color: var(--warn);
+}
+
+.ctxmeter.is-danger .ctxmeter__pct {
+  color: var(--danger);
+}
+
+.ctxmeter__state {
+  margin: 2px 0 10px;
+  color: var(--muted);
+}
+
+.ctxmeter__bar {
+  display: flex;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--surface-3);
+}
+
+.ctxmeter__bar span {
+  height: 100%;
+}
+
+.ctxmeter__bar span + span {
+  border-left: 1px solid var(--surface);
+}
+
+.ctxmeter .is-base {
+  background: var(--ink-2);
+}
+
+.ctxmeter .is-board {
+  background: var(--lime);
+}
+
+.ctxmeter .is-talk {
+  background: #7aa2e8;
+}
+
+.ctxmeter .is-data {
+  background: #e0a84a;
+}
+
+.ctxmeter .is-images {
+  background: #c58be0;
+}
+
+.ctxmeter__legend {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ctxmeter__legend li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ctxmeter__legend i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.ctxmeter__legend span {
+  flex: 1;
+  color: var(--ink-2);
+}
+
+.ctxmeter__legend b {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.ctxmeter__note {
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--ink-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ctxmeter__fill {
+    transition: none;
+  }
+
+  .ctxmeter.is-danger .ctxmeter__ring svg {
+    animation: none;
+  }
+}

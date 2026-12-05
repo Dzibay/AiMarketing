@@ -384,6 +384,8 @@ class ModelClassBody(BaseModel):
     enabled: bool = True
     # Модель понимает картинки: сообщения с картинками уходят ей.
     vision: bool = False
+    # Окно контекста в токенах; None — по названию модели.
+    context_window: int | None = None
     # None — резервы не трогать (старый клиент), [] — убрать все.
     reserves: list[ReserveModelBody] | None = None
 
