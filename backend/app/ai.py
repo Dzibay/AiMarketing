@@ -986,7 +986,9 @@ def _anthropic_parts(content) -> list[dict]:
     return blocks
 
 
-def anthropic_body(messages: list[dict], tools: list[dict] | None, model: str, *, volatile_tail: int = 0) -> dict:
+def anthropic_body(
+    messages: list[dict], tools: list[dict] | None, model: str, *, volatile_tail: int = 0, tool_choice: str = ""
+) -> dict:
     """Запрос chat/completions (сообщения и инструменты OpenAI) → тело /v1/messages с точками кэша.
 
     volatile_tail — сколько последних сообщений меняются от шага к шагу (служебная сводка): точка кэша
@@ -1049,6 +1051,8 @@ def anthropic_body(messages: list[dict], tools: list[dict] | None, model: str, *
             })
         converted[-1] = {**converted[-1], "cache_control": _EPHEMERAL}
         body["tools"] = converted
+        if tool_choice:
+            body["tool_choice"] = {"type": tool_choice}
     if out:
         at, block = mark if mark is not None else (len(out) - 1, len(out[-1]["content"]) - 1)
         out[at]["content"][block] = {**out[at]["content"][block], "cache_control": _EPHEMERAL}
@@ -1553,6 +1557,9 @@ def _complete_once(cfg: dict, messages: list[dict], tools: list[dict] | None = N
         body["temperature"] = cfg.get("temperature", 0.3)
     if tools:
         body["tools"] = tools
+        # tool_choice="none" — только текст: инструменты остаются в запросе, начало запроса и кэш те же.
+        if cfg.get("tool_choice"):
+            body["tool_choice"] = cfg["tool_choice"]
     if cfg.get("openai_cache") and cfg.get("cache_key"):
         # Запросы одного чата — на один сервер OpenAI: там уже лежит кэш их общего начала.
         body["prompt_cache_key"] = cfg["cache_key"]
@@ -1564,7 +1571,11 @@ def _complete_once(cfg: dict, messages: list[dict], tools: list[dict] | None = N
     if native:
         try:
             native_body = anthropic_body(
-                messages, tools, native["model"], volatile_tail=int(cfg.get("volatile_tail") or 0)
+                messages,
+                tools,
+                native["model"],
+                volatile_tail=int(cfg.get("volatile_tail") or 0),
+                tool_choice=str(cfg.get("tool_choice") or ""),
             )
             data = _send_retrying(cfg, native["url"], native_body, timeout, native=True)
         except YandexError as exc:

@@ -163,6 +163,25 @@ def test_prompt_cache_key_only_for_openai(monkeypatch):
     assert sent[0]["prompt_cache_key"] == "tolk-chat-7" and "prompt_cache_key" not in sent[1]
 
 
+def test_text_only_retry_keeps_tools_and_forbids_calls(monkeypatch):
+    # Пустой ответ дважды подряд — повтор «только текстом»: инструменты те же (кэш цел), вызывать их нельзя.
+    sent = []
+
+    def post(url, json=None, **kw):
+        sent.append(json)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ок"}}]}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(ai.httpx, "post", post)
+    plain = {"base_url": "https://api.openai.com/v1", "model": "gpt-6-luna", "headers": {}, "check_host": False,
+             "user_id": None}
+    ai.complete({**plain, "tool_choice": "none"}, HISTORY, TOOLS)
+    ai.complete(plain, HISTORY, TOOLS)
+    assert sent[0]["tool_choice"] == "none" and sent[0]["tools"] == TOOLS and "tool_choice" not in sent[1]
+    body = ai.anthropic_body(HISTORY, TOOLS, "claude-opus-5-5", tool_choice="none")
+    assert body["tool_choice"] == {"type": "none"} and body["tools"]
+    assert "tool_choice" not in ai.anthropic_body(HISTORY, TOOLS, "claude-opus-5-5")
+
+
 def test_config_routes_claude_natively_and_marks_openai(monkeypatch):
     cls = {"id": "standard", "name": "Стандартная", "model": "claude-opus-5-5", "units_in": 1, "units_out": 1,
            "cost_in": 1, "cost_out": 1, "enabled": True, "vision": False}

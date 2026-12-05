@@ -15316,10 +15316,17 @@ def _empty_turn_text(ctx: Context, chat_id: int) -> tuple[str, list[str]]:
 
 
 # Модель закончила ход без единого слова (пусто или одни подсказки suggest_next) — так бывает после ответа
-# на вопросы и после нескольких чтений. Один раз просим дописать; не вышло — итог хода пишет сервис (_fill_empty_turn).
+# на вопросы и после нескольких чтений. Просим дописать; снова пусто — ещё раз, но уже без инструментов
+# (tool_choice="none": модель может только написать текст — чат 153 дважды вернул одни подсказки после show).
+# Не вышло и так — итог хода пишет сервис (_fill_empty_turn).
 EMPTY_TURN_NUDGE = (
-    "Служебно: ты закончил ход без текста — маркетолог не видит ответа. Напиши ему ответ по тому, что сделал и "
-    "посмотрел, или вызови нужный инструмент, если работа не закончена. Не извиняйся и не упоминай эту заметку."
+    "Служебно: ты закончил ход без текста — маркетолог не видит ответа. Блоки show и кнопки suggest_next — не "
+    "ответ. Напиши ему ответ по тому, что сделал и посмотрел, или вызови нужный инструмент, если работа не "
+    "закончена. Не извиняйся и не упоминай эту заметку."
+)
+EMPTY_TURN_FORCE = (
+    "Служебно: ответа маркетологу всё ещё нет. Инструменты сейчас недоступны — напиши текстом итог по тому, что "
+    "уже посмотрел и показал. Не извиняйся и не упоминай эту заметку."
 )
 
 
@@ -15470,8 +15477,8 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
         seen: dict = {}
         budget = max(int(window * HISTORY_SHARE) - ai.estimate_tokens([system], tools), HISTORY_MIN_TOKENS)
         guard = _LoopGuard()
-        nudge = False  # следующий запрос — повтор пустого ответа с просьбой дописать текст
-        nudged = False  # просьба уже была в этом ходе: второй раз не просим
+        nudge = ""  # следующий запрос — повтор пустого ответа с этой просьбой дописать текст
+        nudges = 0  # сколько раз в этом ходе уже просили: 1 — просьба, 2 — без инструментов, дальше не просим
         held_followups: list[str] = []
         for n in range(MAX_STEPS):
             history = _history(
@@ -15492,10 +15499,11 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
             # пустой ответ — тоже только в запросе, перед сводкой.
             memory = _build_memory(ctx)
             tail = [
-                *([{"role": "user", "content": EMPTY_TURN_NUDGE}] if nudge else []),
+                *([{"role": "user", "content": nudge}] if nudge else []),
                 *([{"role": "user", "content": memory}] if memory else []),
             ]
-            nudge = False
+            text_only = nudge == EMPTY_TURN_FORCE
+            nudge = ""
             messages = [system, *history, *tail]
             request = (ai.estimate_tokens(messages, tools), len(history))
             if request[0] > window * EMERGENCY_SHARE:
@@ -15504,7 +15512,11 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
                 messages = [system, *history, *tail]
                 request = (ai.estimate_tokens(messages, tools), len(history))
             try:
-                reply = ai.complete({**cfg, "volatile_tail": len(tail)}, messages, tools)
+                reply = ai.complete(
+                    {**cfg, "volatile_tail": len(tail), **({"tool_choice": "none"} if text_only else {})},
+                    messages,
+                    tools,
+                )
             except YandexError as exc:
                 return _end_with_error(
                     chat_id, exc.message or "", request, code=exc.code, transient=getattr(exc, "transient", False)
@@ -15525,10 +15537,11 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
             followups = _followups(calls)
             calls = [c for c in calls if c["name"] not in SERVICE_TOOLS]
             if not calls and not (reply["content"] or "").strip():
-                if not nudged and n + 1 < MAX_STEPS and _turn_silent(chat_id):
-                    # Пустое сообщение в ленту не пишем, а просим модель дописать ответ — один раз за ход.
-                    # Если текст в ходе уже есть, подсказки просто уходят к нему.
-                    nudge = nudged = True
+                if nudges < 2 and n + 1 < MAX_STEPS and _turn_silent(chat_id):
+                    # Пустое сообщение в ленту не пишем, а просим модель дописать ответ: сначала просьбой,
+                    # потом без инструментов. Если текст в ходе уже есть, подсказки просто уходят к нему.
+                    nudge = EMPTY_TURN_FORCE if nudges else EMPTY_TURN_NUDGE
+                    nudges += 1
                     held_followups = followups or held_followups
                     continue
                 # Одни подсказки без текста — к последнему ответу хода.
