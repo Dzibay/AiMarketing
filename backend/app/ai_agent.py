@@ -30,6 +30,7 @@ from app.workspaces import (
     AI_CATEGORIES,
     AI_TONES,
     SCHEME_FACT,
+    campaign_fact,
     fact_key,
     get_workspace,
     list_workspace_accounts,
@@ -37,6 +38,7 @@ from app.workspaces import (
     normalize_ai_access,
     normalize_ai_facts,
     normalize_ai_style,
+    project_facts,
     remember_ai_facts,
     require_workspace,
     save_ai_facts,
@@ -919,6 +921,12 @@ def _t_remember(ctx: Context, args: dict) -> dict:
     from app.workspaces import save_ai_facts
 
     key = str(args.get("key") or "")
+    if campaign_fact(key):
+        raise YandexError(
+            "args",
+            "Бюджет, цена цели, стратегия, ставки и даты — параметры одной кампании: они живут в брифе её сборки, в "
+            "память проекта их не пиши",
+        )
     scope = _fact_scope(ctx, fact_key(key), args.get("scope"))
     item = {"key": key, "question": str(args.get("question") or ""), "answer": str(args.get("answer") or "")}
     # scope — где запомнено на самом деле: проект могли убрать из папки клиента посреди хода.
@@ -1601,7 +1609,7 @@ def _t_project(ctx: Context, args: dict) -> dict:
     }
     if brief_filled(brief):
         out["brief"] = {k: v for k, v in brief.items() if v}
-    facts = normalize_ai_facts(ws.get("ai_facts"))
+    facts = project_facts(ws.get("ai_facts"))
     if facts:
         out["answers"] = [{"question": f["question"] or f["key"], "answer": f["answer"]} for f in facts]
     notes = (ws.get("ai_notes") or "").strip()
@@ -4902,8 +4910,8 @@ def _known_facts(ctx) -> dict[str, dict]:
     ws = getattr(ctx, "ws", None)
     if not ws:
         return {}
-    known = {f["key"]: f for f in normalize_ai_facts(ws.get("client_ai_facts"))} if ws.get("client_id") else {}
-    known.update({f["key"]: f for f in normalize_ai_facts(ws.get("ai_facts"))})
+    known = {f["key"]: f for f in project_facts(ws.get("client_ai_facts"))} if ws.get("client_id") else {}
+    known.update({f["key"]: f for f in project_facts(ws.get("ai_facts"))})
     return known
 
 
@@ -4959,7 +4967,9 @@ def _q_questions(ctx: Context, args: dict) -> dict:
             if label and label not in options:
                 options.append(label)
         options = options[:MAX_OPTIONS]
-        remember = bool(key) and _bool(item, "remember", True)
+        # Бюджет, цена цели, стратегия, даты — параметры этой кампании: в памяти проекта они подставились бы в
+        # следующую как «согласованные».
+        remember = bool(key) and not campaign_fact(key) and _bool(item, "remember", True)
         questions.append(
             {
                 "n": len(questions) + 1,
@@ -6879,9 +6889,10 @@ def _project_prompt(ctx: Context) -> str:
         "propose_items stage=extras: ссылка или шаблон проекта; быстрые ссылки — строка на ссылку с "
         "section «Быстрые ссылки», cells [текст до 30 знаков, ссылка, описание до 60] — ссылка и описание в разных "
         "ячейках; уточнения — строка на уточнение "
-        "с section «Уточнения» (до 25 знаков); или у какого объявления взять расширения. В create_campaign "
+        "с section «Уточнения» (до 25 знаков); набор один на всю кампанию, разделы по группам не делай; "
+        "или у какого объявления взять расширения. В create_campaign "
         "согласованные быстрые ссылки и уточнения — в ad.extras каждой группы. 8) Настройки — propose_items stage=settings: строки «Регион», «Тип кампании», "
-        "«Стратегия», «Бюджет» (сумма и «в день» или «в неделю»), «Даты», «Цель»; регион — тот, что в брифе, "
+        "«Стратегия», «Бюджет» (сумма и «в день» или «в неделю»), «Даты», «Цель»; бюджет, цена цели и стратегия — только из брифа и доски этой сборки: суммы из других кампаний и чатов не подставляй и «согласованным» не называй; в брифе их нет — спроси; два разных значения — назови оба и спроси; регион — тот, что в брифе, "
         "а если его не называли — спроси, Россию сам не ставь; допустимые стратегии и цели — "
         "get_campaign_options, id регионов — find_regions; что меняется против брифа — полем campaign (только "
         "меняемые name, region_ids, strategy, daily_budget_rub, href), сервис запишет в черновик. 9) create_campaign "
@@ -7012,7 +7023,7 @@ def _project_prompt(ctx: Context) -> str:
         "Действия над кампаниями другого проекта не предлагай — скажи, что их делают в самом проекте; идеи, "
         "структуру и тексты оттуда можно взять за образец для этого проекта.",
     ]
-    facts = normalize_ai_facts(ws.get("ai_facts"))
+    facts = project_facts(ws.get("ai_facts"))
     first = not ws.get("campaigns_count")
     if first:
         lines.append(FIRST_CAMPAIGN_RULE)
@@ -8995,6 +9006,36 @@ _MORE_ADS_NOTE = (
 )
 
 
+_URL_CELL_RE = re.compile(r"\s*(https?://|www\.)", re.I)
+
+
+def _check_extra_sections(build: dict, rows: list[dict]) -> None:
+    """Быстрые ссылки и уточнения — один набор на кампанию в разделах «Быстрые ссылки» / «Уточнения».
+    Строки с адресами в разделах по группам доска приняла бы за факты этапа: этап «согласован», а в Директ
+    не уходит ничего (чат 136). Ошибка — что поправить модели."""
+    groups = {g["name"] for g in build["groups"]}
+    wrong: dict[str, int] = {}
+    for r in rows:
+        section = str(r.get("section") or "").strip()
+        if _extra_links(section, r)[0]:
+            continue
+        with_url = any(_URL_CELL_RE.match(str(c or "")) for c in (r.get("cells") or [])[1:])
+        if section in groups or with_url:
+            wrong[section or "без раздела"] = wrong.get(section or "без раздела", 0) + (1 if with_url else 0)
+    # Одна строка с адресом вне групп — «Ссылка» или «Основная ссылка» кампании, это факт этапа.
+    bad = sorted(s for s, n in wrong.items() if s in groups or n > 1)
+    if bad:
+        raise YandexError(
+            "args",
+            f"Разделы {_preview([f'«{s}»' for s in bad], 4)}: строки не распознаны как быстрые ссылки или уточнения "
+            "и в Директ бы не попали. Быстрые ссылки и уточнения — один набор на всю кампанию (его получат "
+            "объявления всех групп), разделы по группам не поддерживаются: строка на ссылку с section «Быстрые "
+            "ссылки», cells [текст до 30 знаков, ссылка, описание до 60]; строка на уточнение с section «Уточнения»; "
+            "ссылка объявления — одна строка «Ссылка». Если ТЗ просит разные наборы по группам — скажи маркетологу, "
+            "что сборка ставит общий набор, а разные он сможет выставить после через set_ads_extras.",
+        )
+
+
 def _check_ad_sections(build: dict, rows: list[dict], stage: str) -> None:
     """Объявления и картинки сборки — в группы, которые уже есть на доске; у группы одно объявление
     (до 7 заголовков и 3 текстов вместе с согласованными). Ошибка — что поправить модели."""
@@ -9162,6 +9203,8 @@ def _table_guard(ctx: Context, args: dict, payload: dict) -> dict | None:
         }
     if stage in ("ads", "images"):
         _check_ad_sections(build, rows, stage)
+    if stage == "extras":
+        _check_extra_sections(build, rows)
     if _bool(args, "revise", False):
         return None
     status = {s["key"]: s["status"] for s in build["stages"]}
@@ -14252,7 +14295,7 @@ def _empty_turn_text(ctx: Context, chat_id: int) -> tuple[str, list[str]]:
     → (текст, подсказки) или ('', [])."""
     with pool.connection() as conn:
         rows = _turn_rows(conn, chat_id)
-        if any(r["role"] == "assistant" and (r["content"] or "").strip() for r in rows):
+        if not _silent_rows(rows):
             return "", []
         did = _turn_done_text(conn, chat_id, rows)
     looked = sum(
@@ -14299,11 +14342,19 @@ EMPTY_TURN_NUDGE = (
 )
 
 
+def _silent_rows(rows: list[dict]) -> bool:
+    """После последнего результата инструмента нет ни слова ИИ. Фраза «Проверяю…» перед вызовами — не ответ:
+    ход, кончившийся ею, маркетолог читает как «ИИ не дописал» (чаты 140, 144, 148, 152)."""
+    last_tool = max((i for i, r in enumerate(rows) if r["role"] == "tool"), default=-1)
+    return not any(r["role"] == "assistant" and (r["content"] or "").strip() for r in rows[last_tool + 1 :])
+
+
 def _turn_silent(chat_id: int) -> bool:
-    """В ходе ещё нет ни слова ИИ: без дописанного ответа маркетолог увидел бы только итог сервиса."""
+    """Ход кончился без ответа после того, что ИИ сделал и посмотрел: без дописанного ответа маркетолог увидел
+    бы только итог сервиса или фразу из начала хода."""
     with pool.connection() as conn:
         rows = _turn_rows(conn, chat_id)
-    return not any(r["role"] == "assistant" and (r["content"] or "").strip() for r in rows)
+    return _silent_rows(rows)
 
 
 def _fill_empty_turn(ctx: Context, chat_id: int, model: str) -> None:

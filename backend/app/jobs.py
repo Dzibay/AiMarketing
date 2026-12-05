@@ -37,6 +37,7 @@ NON_RETRYABLE_CODES = frozenset(
         "ai-balance",
         "ai-url",
         "ai-json",
+        "ai-content",
         "site",
         "empty",
         "limit",

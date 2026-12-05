@@ -122,6 +122,23 @@ def fact_key(raw) -> str:
     return "_".join(str(raw or "").lower().split())[:60]
 
 
+# Параметры одной кампании (бюджет, цена цели, стратегия, ставки, даты) — в брифе её сборки, а не в памяти проекта:
+# запомненный бюджет одной кампании ИИ выдавал за «согласованный» в следующей (чаты 130 → 132).
+_CAMPAIGN_FACT_WORDS = ("budget", "бюджет", "cpa", "cpl", "cpc", "drr", "ддр", "bid", "ставк", "strateg", "стратег")
+_CAMPAIGN_FACT_KEYS = {"dates", "даты", "start_date", "end_date", "campaign_dates"}
+
+
+def campaign_fact(key) -> bool:
+    """Ответ о параметре одной кампании: не запоминается и из памяти не подставляется."""
+    key = fact_key(key)
+    return key in _CAMPAIGN_FACT_KEYS or any(w.startswith(_CAMPAIGN_FACT_WORDS) for w in key.split("_"))
+
+
+def project_facts(raw) -> list[dict]:
+    """Запомненные ответы без параметров одной кампании — то, что ИИ видит в памяти."""
+    return [f for f in normalize_ai_facts(raw) if not campaign_fact(f["key"])]
+
+
 def normalize_ai_facts(raw) -> list[dict]:
     """Что ИИ запомнил со слов маркетолога: [{key, question, answer, at}], без пустых ответов."""
     out = []

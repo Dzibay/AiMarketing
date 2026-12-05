@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from app.workspaces import AI_ADDRESS, AI_TONES, normalize_ai_facts, normalize_ai_style, tone_own
+from app.workspaces import AI_ADDRESS, AI_TONES, normalize_ai_style, project_facts, tone_own
 
 # Порядок памяти в промпте проекта и что важнее при споре.
 MEMORY_ORDER_RULE = (
@@ -38,7 +38,7 @@ def client_lines(ws: dict, project_keys: set[str]) -> list[str]:
     if not _client_id(ws):
         return []
     notes = str(ws.get("client_ai_notes") or "").strip()
-    facts = [f for f in normalize_ai_facts(ws.get("client_ai_facts")) if f["key"] not in project_keys]
+    facts = [f for f in project_facts(ws.get("client_ai_facts")) if f["key"] not in project_keys]
     if not notes and not facts:
         return []
     name = ws.get("client_name") or ""
@@ -65,7 +65,7 @@ def memory_lines(ws: dict, prefs: dict | None, *, facts: list[dict] | None = Non
     блоке аккаунта, до клиента, поэтому тон из «Что ИИ знает о клиенте» его перекрывает.
     """
     prefs = prefs if isinstance(prefs, dict) else {}
-    facts = normalize_ai_facts(ws.get("ai_facts")) if facts is None else facts
+    facts = project_facts(ws.get("ai_facts")) if facts is None else facts
     rules = str(prefs.get("rules") or "").strip()
     client = client_lines(ws, {f["key"] for f in facts})
     out: list[str] = []

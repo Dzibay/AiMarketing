@@ -181,8 +181,9 @@ def test_questions_skip_known_keys_and_clean_options():
     assert out == {
         "understanding": "Нужно перезапустить кампанию.\n\nСхема 0 ₽ затухла.",
         "questions": [
+            # бюджет — параметр одной кампании: в память проекта не идёт (чаты 130 → 132)
             {"n": 1, "key": "test_budget", "question": "Лимит на тест?", "options": ["5 000 ₽", "10 000 ₽", "x" * 200],
-             "multiple": True, "remember": True},
+             "multiple": True, "remember": False},
             # тот же key второй раз — вопрос задаём, но не запоминаем
             {"n": 2, "key": "", "question": "Ещё раз про лимит?", "options": ["Да", "Нет"],
              "multiple": True, "remember": False},

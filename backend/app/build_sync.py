@@ -404,6 +404,15 @@ class _Writer:
     def _href(self, group: dict) -> str:
         return str(group.get("href") or (self.build.get("campaign") or {}).get("href") or "").strip()
 
+    def _tracking(self, cid: int) -> None:
+        """Метки кампании — по её шаблону с метками из ТЗ."""
+        from app import actions, links
+
+        current = actions.get_campaign_settings(self.user_id, cid).get("tracking_params") or ""
+        fixed = links.campaign_tracking(self.user_id, cid, current)
+        if fixed is not None:
+            actions.update_campaign_settings(self.user_id, cid, {"tracking_params": fixed})
+
     def ads(self) -> None:
         from app import ads, links
 
@@ -413,12 +422,17 @@ class _Writer:
         # как его выбор в карточке ref. Только когда посадочные на доске поменялись: ref, который потом сменили
         # в чате (set_campaign_ref), повторная синхронизация не откатывает.
         hrefs = sorted({h for h in [self._href(g) for g in self.build["groups"]] if h})
-        if hrefs and self.state.get("link_hrefs") != hrefs:
+        # Метки (utm) из ТЗ бывают и только в быстрых ссылках: из адресов объявлений и быстрых ссылок их снимают,
+        # поэтому их значения — в параметры кампании, иначе они молча сменились бы шаблонными (чат 136).
+        tag_hrefs = sorted({s["href"] for s in _approved(self.build.get("sitelinks")) if s.get("href")})
+        seen = [*hrefs, *tag_hrefs]
+        if seen and self.state.get("link_hrefs") != seen:
             try:
-                links.pin_href_params(self.user_id, cid, hrefs)
-                self.state["link_hrefs"] = hrefs
+                if links.pin_href_params(self.user_id, cid, hrefs, tag_hrefs) is not None:
+                    self._tracking(cid)
+                self.state["link_hrefs"] = seen
             except YandexError as exc:
-                self.warn(f"ref посадочной не закреплён за кампанией: {exc.message or exc.code}")
+                self.warn(f"ref и метки посадочной не закреплены за кампанией: {exc.message or exc.code}")
         template = links.campaign_template(self.user_id, cid)
         for group in self.build["groups"]:
             entry = mine.get(group["name"])

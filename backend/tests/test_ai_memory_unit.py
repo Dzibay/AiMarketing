@@ -227,7 +227,7 @@ def test_questions_offer_scope_only_for_project_with_client():
     ask = {"questions": [
         {"key": "success_criteria", "question": "Что считаем успехом?"},
         {"key": "deadline", "question": "Срок?"},
-        {"key": "budget", "question": "Бюджет?", "scope": "client"},
+        {"key": "tone_of_voice", "question": "Тон?", "scope": "client"},
         {"key": "region", "question": "Регион?"},
         {"key": "tmp", "question": "Разово?", "remember": False},
     ]}
@@ -235,7 +235,7 @@ def test_questions_offer_scope_only_for_project_with_client():
     by_key = {q["key"]: q for q in out["questions"]}
     assert by_key["success_criteria"]["scope"] == "client"
     assert by_key["deadline"]["scope"] == "site"
-    assert by_key["budget"]["scope"] == "client"
+    assert by_key["tone_of_voice"]["scope"] == "client"
     assert "scope" not in by_key["tmp"]  # не запоминаем — и выбирать нечего
     # Ответ клиента — уже известен: вопрос не задаём, показываем ответ.
     assert "region" not in by_key
@@ -436,3 +436,23 @@ def test_log_rows_keep_manual_and_undone_only(monkeypatch):
     monkeypatch.setattr(journal, "list_action_logs", lambda user_id, limit, workspace_id=None: items)
     out = ai_digest._log_rows(1, 2, 30)
     assert [(i["id"], i["_undone"]) for i in out] == [(1, False), (3, True)]
+
+
+def test_campaign_params_are_not_remembered_or_reused():
+    """Бюджет одной кампании в памяти проекта выдавался за «согласованный» в следующей (чаты 130 → 132)."""
+    from app.workspaces import campaign_fact
+
+    assert campaign_fact("campaign_budget") and campaign_fact("Weekly Budget") and campaign_fact("target_cpa")
+    assert campaign_fact("strategy") and campaign_fact("bid_ceiling") and campaign_fact("campaign_dates")
+    assert not campaign_fact("forbidden_words") and not campaign_fact("success_criteria")
+    assert not campaign_fact("delivery_terms") and not campaign_fact("region")
+    old = {"key": "campaign_budget", "question": "Бюджет?", "answer": "14 000 ₽ в неделю"}
+    ctx = FakeContext(client_ws(ai_facts=[old, SITE_FACT]))
+    out = ai_agent._q_questions(ctx, {"questions": [{"key": "campaign_budget", "question": "Бюджет?"}]})
+    # Запомненный раньше бюджет не подставляется: вопрос задаётся, ответ не запоминается.
+    assert out["answered"] == []
+    assert out["questions"][0]["remember"] is False and "scope" not in out["questions"][0]
+    lines = " ".join(ai_agent.ai_memory.memory_lines(client_ws(ai_facts=[old, SITE_FACT]), {}))
+    assert "14 000" not in lines and "Только Казань" in lines
+    with pytest.raises(ai_agent.YandexError):
+        ai_agent._t_remember(ctx, {"key": "campaign_budget", "question": "Бюджет?", "answer": "10 000 ₽"})

@@ -185,7 +185,15 @@ def with_own(t: dict | None, own: dict | None) -> dict | None:
     keys = {k for k, _ in params}
     # Параметра в шаблоне может и не быть (шаблон без ref) — у кампании он всё равно свой.
     params += [(str(k), str(v)) for k, v in own.items() if k not in keys and v not in (None, "") and not _misplaced(str(k), t)]
-    return t if params == t["ad_params"] else {**t, "ad_params": params}
+    # Метки (utm), которые маркетолог дал для кампании в ТЗ, — вместо шаблонных: они уходят в её параметры.
+    tracking = [(k, str(own[k]) if own.get(k) not in (None, "") else v) for k, v in t["tracking"]]
+    tags = {k for k, _ in tracking}
+    tracking += [
+        (str(k), str(v)) for k, v in own.items() if k not in tags and k not in keys and v not in (None, "") and _misplaced(str(k), t)
+    ]
+    if params == t["ad_params"] and tracking == t["tracking"]:
+        return t
+    return {**t, "ad_params": params, "tracking": tracking}
 
 
 def _split(href: str | None):
@@ -213,9 +221,20 @@ def given_params(href: str | None, t: dict) -> dict[str, str]:
     return out
 
 
+def given_tracking(href: str | None, t: dict) -> dict[str, str]:
+    """Метки (utm и др.), указанные в ссылке на сайт шаблона: им место в параметрах кампании. {метка: значение}"""
+    if not same_site(href, t):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in _pairs(_split(href).query):
+        if value and _misplaced(key, t):
+            out.setdefault(key, value)
+    return out
+
+
 def own_values(t: dict, params: dict[str, str]) -> dict[str, str | None]:
     """Что записать в own кампании: значение как в шаблоне — None (параметр по шаблону)."""
-    wanted = dict(t["ad_params"])
+    wanted = dict(t["ad_params"] + t["tracking"])
     return {k: None if k in wanted and _same(v, wanted[k]) else v for k, v in params.items()}
 
 
@@ -464,11 +483,15 @@ def campaign_template(user_id: int, campaign_row_id: int) -> dict | None:
     return with_own(t, choice["own"])
 
 
-def pin_href_params(user_id: int, campaign_row_id: int, hrefs: list[str | None]) -> dict | None:
+def pin_href_params(
+    user_id: int, campaign_row_id: int, hrefs: list[str | None], tag_hrefs: list[str | None] | None = None
+) -> dict | None:
     """Закрепляет за кампанией ref (и другие параметры шаблона) из ссылок, которые маркетолог согласовал сам
     (посадочная в брифе сборки): дальше этот ref ставится в её объявления, а проверка ссылок считает его
-    правильным. Параметр закрепляется, только если во всех ссылках он один; значение как в шаблоне — вернуть
-    шаблонный. → что теперь хранится, None — ничего не изменилось."""
+    правильным. Так же — метки (utm) из этих ссылок и из tag_hrefs (быстрые ссылки сборки): их значения из ТЗ
+    идут в параметры кампании вместо шаблонных, а не теряются. Параметр закрепляется, только если во всех
+    ссылках он один; значение как в шаблоне — вернуть шаблонный. → что теперь хранится, None — ничего не
+    изменилось."""
     t, choice = _campaign_link_row(user_id, campaign_row_id)
     if t is None:
         return None
@@ -477,16 +500,28 @@ def pin_href_params(user_id: int, campaign_row_id: int, hrefs: list[str | None])
         for key, value in given_params(href, t).items():
             if not any(_same(value, v) for v in values.setdefault(key, [])):
                 values[key].append(value)
+    tags: dict[str, list[str]] = {}
+    for href in [*hrefs, *(tag_hrefs or [])]:
+        for key, value in given_tracking(href, t).items():
+            if not any(_same(value, v) for v in tags.setdefault(key, [])):
+                tags[key].append(value)
+    picked = {k: vs[0] for k, vs in values.items() if len(vs) == 1}
+    picked.update({k: vs[0] for k, vs in tags.items() if len(vs) == 1 and k not in picked})
     wanted = dict(t["ad_params"])
-    own = {
-        k: v
-        for k, v in own_values(t, {k: vs[0] for k, vs in values.items() if len(vs) == 1}).items()
-        if (choice["own"].get(k) or None) != v
-    }
+    own = {k: v for k, v in own_values(t, picked).items() if (choice["own"].get(k) or None) != v}
     if not own:
         return None
-    asked = {k: [v, wanted[k]] for k, v in own.items() if v}
+    asked = {k: [v, wanted[k]] for k, v in own.items() if v and k in wanted}
     return save_link_choice(user_id, campaign_row_id, own=own, asked=asked)
+
+
+def campaign_tracking(user_id: int, campaign_row_id: int, current: str | None) -> str | None:
+    """Метки кампании по её шаблону (с метками из ТЗ); None — менять нечего."""
+    t = campaign_template(user_id, campaign_row_id)
+    if t is None:
+        return None
+    fixed = merge_tracking(current, t)
+    return None if fixed == (current or "") else fixed
 
 
 def adgroup_template(user_id: int, adgroup_row_id: int) -> dict | None:

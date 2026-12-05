@@ -1106,6 +1106,12 @@ ERROR_DOWN = "ИИ временно недоступен — сбой на на�
 ERROR_TOO_MUCH = "Слишком много данных для ИИ за один раз. Сократите объём и повторите."
 # Модель ответила, но не JSON по схеме и после просьбы исправиться — обычно проходит со второго раза.
 ERROR_FORMAT = "ИИ ответил не по формату — повторите ещё раз."
+# Фильтр провайдера отклонил запрос (политика контента): запасные модели не помогли. Повтор того же упрётся
+# в то же — нужна другая формулировка или меньше текста со страниц сайта (обычно фильтр срабатывает на них).
+ERROR_CONTENT = (
+    "Модель отказалась обработать этот запрос: сработал фильтр содержания у провайдера ИИ. Это не сбой — кампании и "
+    "данные в порядке. Переформулируйте просьбу или разбейте её на части; если не поможет — начните новый чат."
+)
 # Ошибки тарифа — вид «plan» (тексты уже написаны для пользователя, как и все не провайдерские).
 PLAN_ERRORS = {"units-exhausted", "subscription-expired", "feature-locked", "project-locked"}
 # Генератор картинок (image_gen): временные сбои и отказы провайдера. image-error (картинка не та: битая,
@@ -1117,7 +1123,7 @@ IMAGE_ERRORS = IMAGE_BUSY_ERRORS | {"image-auth", "image-balance", "image-api"}
 BUSY_ERRORS = {"ai-limit", "ai-error", "ai-network", "ai-timeout", "bridge-network"} | IMAGE_BUSY_ERRORS
 # Ошибки провайдера, моста и настроек модели — в кабинете их текст заменяется понятным (human_error).
 PROVIDER_ERRORS = BUSY_ERRORS | IMAGE_ERRORS | {
-    "ai-balance", "ai-auth", "ai-model", "ai-url", "ai-provider", "ai-folder", "ai-class", "ai-price", "ai-temperature",
+    "ai-content", "ai-balance", "ai-auth", "ai-model", "ai-url", "ai-provider", "ai-folder", "ai-class", "ai-price", "ai-temperature",
     "ai-region", "ai-json",
 }
 # Запрос такого размера, не дождавшийся ответа, — скорее всего, дело в длине разговора.
@@ -1142,6 +1148,19 @@ _BROKEN_HISTORY = re.compile(
     r"tool_calls?\b|tool_call_id|tool_use|tool_result|role.{0,3}tool\b|function (call|response) turn|roles must alternate",
     re.I,
 )
+
+
+# Отказ фильтра содержания провайдера: «отклонены политикой контента», content_filter, content policy / moderation.
+_CONTENT_POLICY = re.compile(
+    r"политик\w* (контента|содержани|безопасност)|content.?(policy|filter|moderation)|"
+    r"safety (system|filter|policy)|responsible ai|flagged as (inappropriate|unsafe)",
+    re.I,
+)
+
+
+def content_refusal(code: str, message: str) -> bool:
+    """Провайдер отклонил запрос по своей политике содержания (не перегрузка и не сбой)."""
+    return code == "ai-content" or (code == "ai-error" and bool(_CONTENT_POLICY.search(message or "")))
 
 
 def is_provider_error(code: str) -> bool:
@@ -1179,6 +1198,8 @@ def human_error(
         return (ERROR_LONG if chat else ERROR_TOO_MUCH), "long"
     if code == "ai-json":
         return ERROR_FORMAT, "busy"
+    if content_refusal(code, message):
+        return ERROR_CONTENT, "long" if chat else "down"
     # Отказ в самом запросе (400/404/422…): повтор через минуту упрётся в то же.
     if code == "ai-error" and not transient and _rejected(message):
         if chat and _BROKEN_HISTORY.search(message):
@@ -1433,7 +1454,12 @@ def _complete_chain(cfg: dict, messages: list[dict], tools: list[dict] | None, a
         except YandexError as exc:
             # Отказ мимо _send_retrying (адрес API, непонятный ответ, мост запасной) — тоже в журнал попыток.
             _note_failure(current or {**cfg, "model_name": names[i]}, exc)
-            final = exc.code not in FALLBACK_CODES or (exc.code == "ai-limit" and getattr(exc, "transient", False))
+            if content_refusal(exc.code, exc.message or ""):
+                # Фильтр одного провайдера — не другого: пробуем запасные, а модель недоступной не считаем.
+                exc = YandexError("ai-content", exc.message or "")
+            final = exc.code not in FALLBACK_CODES | {"ai-content"} or (
+                exc.code == "ai-limit" and getattr(exc, "transient", False)
+            )
             if exc.code in ("ai-model", "ai-balance") or (exc.code == "ai-limit" and not final):
                 _down[names[i]] = time.monotonic() + MODEL_DOWN_SECONDS
             if final or n == len(order) - 1:
@@ -1442,7 +1468,7 @@ def _complete_chain(cfg: dict, messages: list[dict], tools: list[dict] | None, a
                         first.code,
                         f"{first.message or first.code}. Запасная модель {names[i]} тоже не ответила: {exc.message or exc.code}",
                     ) from exc
-                raise
+                raise exc
             first = first or exc
             if attempts:
                 attempts[-1]["fallback"] = True
