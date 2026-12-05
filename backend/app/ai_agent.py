@@ -1650,11 +1650,18 @@ def search_chat_messages(chat_id: int, query: str, who: str = "any", limit: int 
     with pool.connection() as conn:
         rows = conn.execute(
             """
-            SELECT id, role, content, created_at FROM ai_messages
-            WHERE chat_id = %s AND role = ANY(%s) AND content <> '' AND content ILIKE ANY(%s)
+            WITH RECURSIVE chain AS (
+                SELECT id, parent_chat_id, 0 AS depth FROM ai_chats WHERE id = %s
+                UNION ALL
+                SELECT c.id, c.parent_chat_id, chain.depth + 1 FROM ai_chats c
+                JOIN chain ON c.id = chain.parent_chat_id AND c.user_id = (SELECT user_id FROM ai_chats WHERE id = %s)
+                WHERE chain.depth < %s
+            )
+            SELECT id, chat_id, role, content, created_at FROM ai_messages
+            WHERE chat_id IN (SELECT id FROM chain) AND role = ANY(%s) AND content <> '' AND content ILIKE ANY(%s)
             ORDER BY id DESC LIMIT 300
             """,
-            (chat_id, roles, patterns),
+            (chat_id, chat_id, CHAT_CHAIN_DEPTH, roles, patterns),
         ).fetchall()
     scored = []
     for r in rows:
@@ -1664,14 +1671,15 @@ def search_chat_messages(chat_id: int, query: str, who: str = "any", limit: int 
     out = []
     for _, _, r in scored[:limit]:
         text = r["content"] or ""
-        out.append(
-            {
-                "message_id": r["id"],
-                "who": "маркетолог" if r["role"] == "user" else "ИИ",
-                "at": r["created_at"].strftime("%d.%m.%Y %H:%M") if r.get("created_at") else "",
-                "text": text if len(text) <= CHAT_SEARCH_TEXT else text[:CHAT_SEARCH_TEXT] + "…",
-            }
-        )
+        item = {
+            "message_id": r["id"],
+            "who": "маркетолог" if r["role"] == "user" else "ИИ",
+            "at": r["created_at"].strftime("%d.%m.%Y %H:%M") if r.get("created_at") else "",
+            "text": text if len(text) <= CHAT_SEARCH_TEXT else text[:CHAT_SEARCH_TEXT] + "…",
+        }
+        if r.get("chat_id") not in (None, chat_id):
+            item["previous_chat"] = True
+        out.append(item)
     return sorted(out, key=lambda m: m["message_id"])
 
 
@@ -5647,8 +5655,8 @@ _AD_EDIT = {
 TOOLS = [
     _fn(
         "search_chat_history",
-        "Поиск по всей переписке этого чата, включая начало, которое ты видишь только сводкой: подходящие реплики "
-        "маркетолога и твои ответы дословно, с датой. Когда в сводке не хватает точных слов, цифр или причины "
+        "Поиск по всей переписке этого чата, включая начало, которое ты видишь только сводкой, и прошлый чат, если этот — "
+        "его продолжение (previous_chat): подходящие реплики маркетолога и твои ответы дословно, с датой. Когда в сводке не хватает точных слов, цифр или причины "
         "решения — найди исходное, а не угадывай.",
         {
             "query": {"type": "string", "description": "слова, которые были в нужных сообщениях"},
@@ -7321,6 +7329,7 @@ def _chat_out(row: dict) -> dict:
             if row.get("summary")
             else None
         ),
+        "parent_chat_id": row.get("parent_chat_id"),
     }
 
 
@@ -13885,6 +13894,8 @@ def context_out(raw) -> dict | None:
 
 # Отрезано бюджетом истории столько сообщений без сводки — сжимаем.
 SUMMARY_MIN_CUT = 20
+# «Новый чат с итогами»: поиск по переписке заходит в прошлые чаты цепочки не глубже стольких.
+CHAT_CHAIN_DEPTH = 5
 # Последний запрос занял столько процентов окна — сжимаем, не дожидаясь обрезки.
 SUMMARY_PCT = 70
 # После сжатия дословно остаётся история примерно на эту долю окна; «Сжать сейчас» — на меньшую.
@@ -13924,11 +13935,22 @@ facts — устойчивые указания маркетолога, кото
 Таких нет — пустой список."""
 
 
+_PARENT_BLOCK = """
+
+## Итоги прошлого чата (сводка от {at})
+Этот чат — продолжение прошлого: маркетолог начал новый, чтобы ты не тащил длинную историю. Ниже главное из него. \
+Точные слова маркетолога, цифры или причину решения из прошлого чата находи инструментом search_chat_history, \
+а не угадывай.
+
+{text}"""
+
+
 def _summary_block(chat: dict) -> str:
     if not chat.get("summary"):
         return ""
     at = chat.get("summary_at")
-    return _SUMMARY_BLOCK.format(at=at.strftime("%d.%m.%Y %H:%M") if at else "—", text=chat["summary"])
+    block = _PARENT_BLOCK if chat.get("parent_chat_id") and not chat.get("summary_upto") else _SUMMARY_BLOCK
+    return block.format(at=at.strftime("%d.%m.%Y %H:%M") if at else "—", text=chat["summary"])
 
 
 def _summary_line(r: dict) -> str:
@@ -14093,32 +14115,13 @@ def compress_chat(user_id: int, chat_id: int, *, force: bool = False) -> dict:
             if force:
                 raise YandexError("args", "Сжимать пока нечего: разговор короткий, ИИ помнит его целиком")
             return {"compressed": False, "reason": "short"}
-        ws = require_workspace(user_id, chat["workspace_id"]) if chat["workspace_id"] else None
-        facts = normalize_ai_facts((ws or {}).get("ai_facts"))
-        memory = "\n".join(f"- {f.get('question') or f['key']}: {f.get('answer')}" for f in facts) or "—"
-        prompt = (
-            f"Память фактов проекта:\n{memory}\n\n"
-            f"Прежняя сводка:\n{chat.get('summary') or '—'}\n\n"
-            f"Начало разговора, которое нужно сжать:\n{_summary_input(rows)}"
-        )
         try:
-            cfg = {**ai.load_config(user_id, "chat_summary", chat["workspace_id"]), "chat_id": chat_id}
-            ai.check_budget(cfg)
-            data = ai.complete_json(
-                cfg, [{"role": "system", "content": _SUMMARY_PROMPT}, {"role": "user", "content": prompt}]
-            )
+            text, remembered = _make_summary(user_id, chat, rows)
         except YandexError:
             if force:
                 raise
             log.warning("Сводка чата %s не сделана", chat_id, exc_info=True)
             return {"compressed": False, "reason": "error"}
-        text = str(data.get("summary") or "").strip()
-        if not text:
-            if force:
-                raise YandexError("ai-bad-json", "ИИ не смог сжать разговор — попробуйте ещё раз")
-            return {"compressed": False, "reason": "empty"}
-        text = text[:SUMMARY_MAX_CHARS]
-        remembered = _summary_facts(user_id, chat["workspace_id"], data.get("facts"))
         upto = rows[-1]["id"]
         removed = sum(len(_summary_line(r)) for r in rows)
         with pool.connection() as conn:
@@ -14127,6 +14130,80 @@ def compress_chat(user_id: int, chat_id: int, *, force: bool = False) -> dict:
                 (text, upto, Jsonb(_context_after_summary(chat.get("context"), removed, len(text), cut)), chat_id),
             )
     return {"compressed": True, "messages": len(rows), "facts": remembered}
+
+
+def _make_summary(user_id: int, chat: dict, rows: list[dict], *, label: str = "Начало разговора, которое нужно сжать") -> tuple[str, int]:
+    """Сводка прежней сводки и rows дешёвым классом модели, списание — с пользователя (в счёт чата).
+    Указания маркетолога — в память фактов. → (текст, сколько указаний запомнено)."""
+    ws = require_workspace(user_id, chat["workspace_id"]) if chat["workspace_id"] else None
+    facts = normalize_ai_facts((ws or {}).get("ai_facts"))
+    memory = "\n".join(f"- {f.get('question') or f['key']}: {f.get('answer')}" for f in facts) or "—"
+    prompt = (
+        f"Память фактов проекта:\n{memory}\n\n"
+        f"Прежняя сводка:\n{chat.get('summary') or '—'}\n\n"
+        f"{label}:\n{_summary_input(rows)}"
+    )
+    cfg = {**ai.load_config(user_id, "chat_summary", chat["workspace_id"]), "chat_id": chat["id"]}
+    ai.check_budget(cfg)
+    data = ai.complete_json(cfg, [{"role": "system", "content": _SUMMARY_PROMPT}, {"role": "user", "content": prompt}])
+    text = str(data.get("summary") or "").strip()
+    if not text:
+        raise YandexError("ai-bad-json", "ИИ не смог сжать разговор — попробуйте ещё раз")
+    return text[:SUMMARY_MAX_CHARS], _summary_facts(user_id, chat["workspace_id"], data.get("facts"))
+
+
+def _continue_title(title: str) -> str:
+    title = (title or "").strip()
+    if not title or title == "Новый чат":
+        return "Продолжение чата"
+    title = re.sub(r"\s*·\s*продолжение( \d+)?$", "", title)
+    return f"{title[:100]} · продолжение"
+
+
+def check_continuable(user_id: int, chat_id: int) -> None:
+    """«Новый чат с итогами»: ИИ не отвечает и в чате есть что переносить."""
+    with pool.connection() as conn:
+        chat = _require_chat(conn, user_id, chat_id)
+        if chat["status"] == "running":
+            raise YandexError("busy", "ИИ ещё отвечает — дождитесь ответа, потом начните новый чат")
+        has = conn.execute(
+            "SELECT 1 FROM ai_messages WHERE chat_id = %s AND role = 'user' LIMIT 1", (chat_id,)
+        ).fetchone()
+    if has is None and not chat.get("summary"):
+        raise YandexError("args", "В этом чате пока нечего переносить — просто начните новый")
+
+
+def continue_chat(user_id: int, chat_id: int) -> dict:
+    """«Новый чат с итогами»: сводка всего разговора — первой запиской нового чата того же проекта, со ссылкой на
+    старый. Старый чат не меняется. → {chat, facts}."""
+    with _SummaryLock(chat_id) as got:
+        if not got:
+            raise YandexError("busy", "Этот чат сейчас сжимается — попробуйте через минуту")
+        check_continuable(user_id, chat_id)
+        with pool.connection() as conn:
+            chat = _require_chat(conn, user_id, chat_id)
+            rows = conn.execute(
+                "SELECT * FROM ai_messages WHERE chat_id = %s AND id > %s ORDER BY id",
+                (chat_id, int(chat.get("summary_upto") or 0)),
+            ).fetchall()
+        if any(r["role"] == "user" for r in rows):
+            text, remembered = _make_summary(user_id, chat, rows, label="Разговор, который нужно сжать")
+        else:
+            text, remembered = chat["summary"], 0
+        try:
+            model_class = _usable_class(chat.get("model_class") or "")
+        except YandexError:
+            model_class = ""
+        new = create_chat(user_id, chat["workspace_id"], _continue_title(chat.get("title") or ""), model_class)
+        with pool.connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE ai_chats SET summary = %s, summary_upto = 0, summary_at = NOW(), parent_chat_id = %s
+                WHERE id = %s RETURNING *
+                """,
+                (text, chat_id, new["id"]),
+            ).fetchone()
+    return {"chat": _chat_out(row), "facts": remembered}
 
 
 def _context_after_summary(raw, removed_chars: int, summary_chars: int, cut: int | None):

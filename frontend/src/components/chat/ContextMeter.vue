@@ -35,13 +35,25 @@
         </li>
       </ul>
       <p v-if="pct >= 85" class="ctxmeter__note">
-        Тема сменилась? Начните новый чат — так ИИ ответит точнее и не упустит начало разговора.
+        Тема сменилась? Начните новый чат — ИИ возьмёт итоги этого и ответит точнее.
       </p>
-      <div v-if="expert && pct >= 40" class="ctxmeter__actions">
+      <div v-if="pct >= 85 || (expert && pct >= 40)" class="ctxmeter__actions">
         <button
+          v-if="pct >= 85"
+          type="button"
+          class="btn btn--sm"
+          :disabled="busy"
+          @click="continueChat"
+        >
+          <span v-if="continuing" class="spinner" aria-hidden="true" />
+          <MessageSquarePlus v-else aria-hidden="true" />
+          {{ continuing ? 'Переношу итоги…' : 'Новый чат с итогами' }}
+        </button>
+        <button
+          v-if="expert && pct >= 40"
           type="button"
           class="btn btn--ghost btn--sm"
-          :disabled="compressing || status === 'running'"
+          :disabled="busy"
           @click="compress"
         >
           <span v-if="compressing" class="spinner" aria-hidden="true" />
@@ -54,7 +66,7 @@
 </template>
 
 <script setup>
-import { Archive } from '@lucide/vue'
+import { Archive, MessageSquarePlus } from '@lucide/vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { aiApi, errorText } from '../../api/web'
 import { useChat } from '../../composables/useChat'
@@ -74,10 +86,12 @@ const LABELS = {
 }
 
 const { expert } = useExpert()
-const { chat, chatId, status, loadChat } = useChat()
+const { chat, chatId, status, loadChat, chats, chatsChanged, goChat } = useChat()
 const open = ref(false)
 const root = ref(null)
 const compressing = ref(false)
+const continuing = ref(false)
+const busy = computed(() => compressing.value || continuing.value || status.value === 'running')
 const summary = computed(() => chat.value?.summary || null)
 
 async function compress() {
@@ -92,6 +106,23 @@ async function compress() {
     pushToast(errorText(err), 'error')
   } finally {
     compressing.value = false
+  }
+}
+
+async function continueChat() {
+  continuing.value = true
+  try {
+    const res = await aiApi.continueChat(chatId.value)
+    const facts = res.facts ? ` Указания маркетолога (${res.facts}) — в память проекта.` : ''
+    chats.value = [res.chat, ...chats.value.filter((c) => c.id !== res.chat.id)]
+    chatsChanged()
+    open.value = false
+    await goChat(res.chat.id)
+    pushToast(`Новый чат начат с итогами прошлого.${facts}`, 'success')
+  } catch (err) {
+    pushToast(errorText(err), 'error')
+  } finally {
+    continuing.value = false
   }
 }
 

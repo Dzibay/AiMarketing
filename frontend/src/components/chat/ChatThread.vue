@@ -31,14 +31,19 @@
           </div>
         </div>
 
-        <details v-else-if="item.role === 'summary'" class="chat-summary">
+        <details v-else-if="item.role === 'summary'" class="chat-summary" :open="!!item.parent">
           <summary>
             <Archive aria-hidden="true" />
-            Раньше — сводкой · ИИ помнит главное
+            {{ item.parent ? 'Итоги прошлого чата · ИИ помнит главное' : 'Раньше — сводкой · ИИ помнит главное' }}
           </summary>
           <div class="chat-summary__text">
             <p>{{ item.content }}</p>
-            <p class="chat-summary__hint">
+            <p v-if="item.parent" class="chat-summary__hint">
+              Сводка от {{ formatDateTime(item.at) }}. Прошлый чат не удалён — ИИ найдёт в нём точные слова.
+              Что-то не так — поправьте сообщением.
+              <button type="button" class="ctxmeter__link" @click="goChat(item.parent)">Открыть прошлый чат</button>
+            </p>
+            <p v-else class="chat-summary__hint">
               Сводка от {{ formatDateTime(item.at) }}. Сообщения выше не удалены — ИИ найдёт в них точные слова.
               Что-то не так — поправьте сообщением.
             </p>
@@ -452,6 +457,7 @@ const {
   loadChat,
   scroller,
   onScroll,
+  goChat,
 } = useChat()
 
 // «Сделать иначе»: открытые формы причины по id действия; отправка отклоняет с причиной — ИИ переделает.

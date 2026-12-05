@@ -313,10 +313,18 @@ export function provideChat({ general, ws, basePath, reloadWs, panel = false, pa
     // Начало разговора сжато в сводку — разделитель перед первым сообщением после неё.
     const summary = chat.value.summary
     let summaryShown = !summary
+    // Продолжение прошлого чата — первой запиской его итоги со ссылкой на него.
+    const summaryItem = summary && {
+      key: 'summary',
+      role: 'summary',
+      content: summary.text,
+      at: summary.at,
+      parent: !summary.upto && chat.value.parent_chat_id ? chat.value.parent_chat_id : null,
+    }
     for (const m of data.value.messages) {
       if (!summaryShown && m.id > summary.upto) {
         summaryShown = true
-        out.push({ key: 'summary', role: 'summary', content: summary.text, at: summary.at })
+        out.push(summaryItem)
       }
       if (m.role === 'user') {
         closeTurn()
@@ -337,6 +345,7 @@ export function provideChat({ general, ws, basePath, reloadWs, panel = false, pa
       }
       for (const e of edits.get(m.id) || []) out.push({ key: `e${e.id}`, role: 'note', content: e.summary })
     }
+    if (!summaryShown) out.push(summaryItem)
     if (status.value !== 'running') closeTurn()
     return out
   })
@@ -998,6 +1007,7 @@ export function provideChat({ general, ws, basePath, reloadWs, panel = false, pa
     goChat,
     // Список чатов и открытый чат
     chats,
+    chatsChanged,
     chatsError,
     archivedCount,
     archivedChats,

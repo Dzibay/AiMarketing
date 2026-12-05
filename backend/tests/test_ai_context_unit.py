@@ -216,3 +216,31 @@ def test_chat_history_tool_is_read_only_and_everywhere():
     assert "search_chat_history" in ai_agent.GENERAL_TOOL_NAMES
     assert ai_agent.TOOL_LABELS["search_chat_history"]
     assert any(t["function"]["name"] == "search_chat_history" for t in ai_agent.GENERAL_TOOLS)
+
+
+# --- Новый чат с итогами (шаг 6) ---------------------------------------------------------------------------
+
+
+def test_continue_title():
+    assert ai_agent._continue_title("") == "Продолжение чата"
+    assert ai_agent._continue_title("Новый чат") == "Продолжение чата"
+    assert ai_agent._continue_title("Кампания на окна") == "Кампания на окна · продолжение"
+    assert ai_agent._continue_title("Кампания на окна · продолжение") == "Кампания на окна · продолжение"
+
+
+def test_summary_block_of_continued_chat():
+    at = datetime(2026, 12, 5, 14, 32)
+    block = ai_agent._summary_block({"summary": "Цель", "summary_at": at, "summary_upto": 0, "parent_chat_id": 9})
+    assert "Итоги прошлого чата" in block and "search_chat_history" in block
+    # Продолжение потом само сжалось — дальше обычная сводка начала разговора.
+    later = ai_agent._summary_block({"summary": "Цель", "summary_at": at, "summary_upto": 50, "parent_chat_id": 9})
+    assert "Раньше в этом чате" in later
+
+
+def test_continue_job_registered():
+    from app.job_handlers import HANDLERS
+
+    assert "ai_chat_continue" in HANDLERS
+    assert ai_agent._chat_out(
+        {"id": 1, "workspace_id": 2, "title": "", "status": "idle", "parent_chat_id": 7, "summary": None}
+    )["parent_chat_id"] == 7

@@ -244,6 +244,12 @@ def _ai_chat_summary(user_id: int, payload: dict, progress: Progress) -> dict:
     return compress_chat(user_id, _int(payload, "chat_id"), force=bool(payload.get("force")))
 
 
+def _ai_chat_continue(user_id: int, payload: dict, progress: Progress) -> dict:
+    from app.ai_agent import continue_chat
+
+    return continue_chat(user_id, _int(payload, "chat_id"))
+
+
 def _notify_answer(user_id: int, chat_id: int, result: dict) -> None:
     """Ответ ИИ готов — запись в колокольчике. Открытый чат сразу отмечает её прочитанной (по ссылке),
     так что в ленте остаются только ответы в закрытых чатах."""
@@ -488,6 +494,7 @@ HANDLERS: dict[str, Handler] = {
     "duplicate_campaign": _duplicate_campaign,
     "ai_chat": _ai_chat,
     "ai_chat_summary": _ai_chat_summary,
+    "ai_chat_continue": _ai_chat_continue,
     "sync_workspace_queries": _sync_workspace_queries,
     "classify_queries": _classify_queries,
     "classify_all_queries": _classify_all_queries,
