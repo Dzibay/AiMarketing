@@ -215,6 +215,12 @@ def _ai_chat(user_id: int, payload: dict, progress: Progress) -> dict:
 
     chat_id = _int(payload, "chat_id")
     result = run_chat(user_id, chat_id, progress)
+    try:
+        from app.ai_agent import schedule_compression
+
+        schedule_compression(user_id, chat_id)
+    except Exception:  # noqa: BLE001 — сжатие — забота о следующих ходах, этот уже сделан
+        log.exception("Сводка чата %s не поставлена", chat_id)
     from app.ai_review import pending_summary_chat
 
     # Разбор недели по расписанию сообщит одной сводкой, без «ИИ ответил» о каждом проекте.
@@ -230,6 +236,12 @@ def _ai_chat(user_id: int, payload: dict, progress: Progress) -> dict:
         except Exception:  # noqa: BLE001 — карточки в Telegram не должны ронять ход ИИ
             log.exception("Telegram: карточки предложений чата %s", chat_id)
     return result
+
+
+def _ai_chat_summary(user_id: int, payload: dict, progress: Progress) -> dict:
+    from app.ai_agent import compress_chat
+
+    return compress_chat(user_id, _int(payload, "chat_id"), force=bool(payload.get("force")))
 
 
 def _notify_answer(user_id: int, chat_id: int, result: dict) -> None:
@@ -475,6 +487,7 @@ HANDLERS: dict[str, Handler] = {
     "run_rules": _run_rules,
     "duplicate_campaign": _duplicate_campaign,
     "ai_chat": _ai_chat,
+    "ai_chat_summary": _ai_chat_summary,
     "sync_workspace_queries": _sync_workspace_queries,
     "classify_queries": _classify_queries,
     "classify_all_queries": _classify_all_queries,

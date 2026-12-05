@@ -1626,6 +1626,69 @@ def _t_project(ctx: Context, args: dict) -> dict:
     return out
 
 
+CHAT_SEARCH_LIMIT = 6
+CHAT_SEARCH_TEXT = 2000
+
+
+def _search_words(query: str) -> list[str]:
+    """Слова запроса без окончаний: «бюджета» и «бюджет» находят друг друга."""
+    words = []
+    for w in re.findall(r"\w{3,}", query.lower()):
+        stem = w[: max(4, len(w) - 2)]
+        if stem not in words:
+            words.append(stem)
+    return words[:8]
+
+
+def search_chat_messages(chat_id: int, query: str, who: str = "any", limit: int = CHAT_SEARCH_LIMIT) -> list[dict]:
+    """Реплики чата по словам: больше совпавших слов — выше, при равенстве — новее."""
+    words = _search_words(query)
+    if not words:
+        return []
+    roles = {"marketer": ["user"], "ai": ["assistant"]}.get(who, ["user", "assistant"])
+    patterns = ["%" + w.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for w in words]
+    with pool.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, role, content, created_at FROM ai_messages
+            WHERE chat_id = %s AND role = ANY(%s) AND content <> '' AND content ILIKE ANY(%s)
+            ORDER BY id DESC LIMIT 300
+            """,
+            (chat_id, roles, patterns),
+        ).fetchall()
+    scored = []
+    for r in rows:
+        text = (r["content"] or "").lower()
+        scored.append((sum(1 for w in words if w in text), r["id"], r))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    out = []
+    for _, _, r in scored[:limit]:
+        text = r["content"] or ""
+        out.append(
+            {
+                "message_id": r["id"],
+                "who": "маркетолог" if r["role"] == "user" else "ИИ",
+                "at": r["created_at"].strftime("%d.%m.%Y %H:%M") if r.get("created_at") else "",
+                "text": text if len(text) <= CHAT_SEARCH_TEXT else text[:CHAT_SEARCH_TEXT] + "…",
+            }
+        )
+    return sorted(out, key=lambda m: m["message_id"])
+
+
+def _t_chat_history(ctx: Context, args: dict) -> dict:
+    query = str(args.get("query") or "").strip()
+    if not _search_words(query):
+        raise YandexError("args", "Нужен query — слова из нужных сообщений, от 3 букв")
+    if ctx.chat_id is None:
+        return {"found": False, "messages": []}
+    who = str(args.get("who") or "any")
+    found = search_chat_messages(ctx.chat_id, query, who if who in ("marketer", "ai") else "any")
+    out = {"found": bool(found), "messages": found}
+    if not found:
+        out["hint"] = "Ничего не нашлось — попробуй другие слова или спроси маркетолога"
+    return out
+
+
 def _t_help(ctx: Context, args: dict) -> dict:
     query = _line(args.get("query"), 300)
     if not query:
@@ -1742,6 +1805,7 @@ READ_TOOLS = {
     "generate_images": _t_generate_images,
     "help_search": _t_help,
     "get_build": _t_build,
+    "search_chat_history": _t_chat_history,
 }
 
 
@@ -5483,6 +5547,7 @@ TOOL_LABELS = {
     "list_ad_images": "Картинки объявлений",
     "generate_images": "Генерация картинок",
     "help_search": "Справка сервиса",
+    "search_chat_history": "Поиск по переписке",
     "get_build": "Что уже согласовано",
     "ask_questions": "Вопросы перед работой",
     "propose_plan": "План работ",
@@ -5580,6 +5645,17 @@ _AD_EDIT = {
 }
 
 TOOLS = [
+    _fn(
+        "search_chat_history",
+        "Поиск по всей переписке этого чата, включая начало, которое ты видишь только сводкой: подходящие реплики "
+        "маркетолога и твои ответы дословно, с датой. Когда в сводке не хватает точных слов, цифр или причины "
+        "решения — найди исходное, а не угадывай.",
+        {
+            "query": {"type": "string", "description": "слова, которые были в нужных сообщениях"},
+            "who": {"type": "string", "enum": ["any", "marketer", "ai"], "description": "чьи сообщения; по умолчанию any"},
+        },
+        ["query"],
+    ),
     _fn(
         "help_search",
         "Справка сервиса «Толк»: статьи о кабинете — как что сделать, где какой экран, тарифы и лимит, "
@@ -6512,6 +6588,7 @@ GENERAL_ASK_TOOLS = ("ask_questions", "propose_plan")
 GENERAL_TOOL_NAMES = frozenset(
     {
         "help_search",
+        "search_chat_history",
         "list_projects",
         "get_project",
         "get_overview",
@@ -7239,6 +7316,11 @@ def _chat_out(row: dict) -> dict:
         "pinned": row.get("pinned_at") is not None,
         "archived": row.get("archived_at") is not None,
         "context": context_out(row.get("context")),
+        "summary": (
+            {"text": row["summary"], "upto": row.get("summary_upto"), "at": _iso(row.get("summary_at"))}
+            if row.get("summary")
+            else None
+        ),
     }
 
 
@@ -13563,18 +13645,22 @@ def _history(
     images: bool = False,
     budget: int | None = None,
     info: dict | None = None,
+    after_id: int | None = None,
 ) -> list[dict]:
     """Сообщения чата для модели. images — модель видит картинки: последние приложенные уходят ей в запросе.
 
     budget — сколько токенов может занять история (_fit_history); info — сюда пишется first_id: с какого
-    сообщения чата начинается история (всё раньше модель видит только сводкой)."""
+    сообщения чата начинается история (всё раньше модель видит только сводкой). after_id — сообщения до него
+    включительно уже в сводке чата."""
+    after = int(after_id or 0)
     with pool.connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM ai_messages WHERE chat_id = %s ORDER BY id DESC LIMIT 400", (chat_id,)
+            "SELECT * FROM ai_messages WHERE chat_id = %s AND id > %s ORDER BY id DESC LIMIT 400", (chat_id, after)
         ).fetchall()
         edits = conn.execute(
-            "SELECT message_id, args FROM ai_actions WHERE chat_id = %s AND tool = 'board_edit' ORDER BY id",
-            (chat_id,),
+            "SELECT message_id, args FROM ai_actions WHERE chat_id = %s AND tool = 'board_edit' "
+            "AND COALESCE(message_id, 0) > %s ORDER BY id",
+            (chat_id, after),
         ).fetchall()
     rows.reverse()
     # Правки с доски — сообщением после того, на котором маркетолог их сделал.
@@ -13789,6 +13875,275 @@ def context_out(raw) -> dict | None:
         "parts": {k: min(100, round(100 * float(parts.get(k) or 0) / window, 1)) for k in CONTEXT_PARTS},
         "at": raw.get("at"),
     }
+
+
+# --- Сводка длинного чата (docs/context-plan.md, 2.2) ------------------------------------------------------
+# Между ходами начало разговора сжимается дешёвой моделью в сводку; сообщения остаются в ai_messages, ИИ находит
+# их дословно через search_chat_history. Сводка идёт в конце системного сообщения: меняется только при новом
+# сжатии, начало запроса стабильно и кэшируется. Перед сжатием устойчивые указания маркетолога уходят в память
+# фактов — там они не сжимаются никогда.
+
+# Отрезано бюджетом истории столько сообщений без сводки — сжимаем.
+SUMMARY_MIN_CUT = 20
+# Последний запрос занял столько процентов окна — сжимаем, не дожидаясь обрезки.
+SUMMARY_PCT = 70
+# После сжатия дословно остаётся история примерно на эту долю окна; «Сжать сейчас» — на меньшую.
+SUMMARY_KEEP_SHARE = 0.3
+SUMMARY_FORCE_KEEP_SHARE = 0.1
+# Меньше стольких сообщений — сжимать нечего.
+SUMMARY_MIN_MESSAGES = 4
+SUMMARY_MAX_CHARS = 2000
+SUMMARY_INPUT_CHARS = 80_000
+SUMMARY_READ_CHARS = 200
+SUMMARY_FACTS = 5
+# Ключ pg_advisory_lock: автоматическое и ручное сжатие одного чата не идут разом.
+_SUMMARY_LOCK = 7_401
+
+_SUMMARY_BLOCK = """
+
+## Раньше в этом чате (сводка до {at})
+Начало разговора сжато: ниже главное из него. Сообщения не удалены — точные слова маркетолога, цифры или причину \
+решения находи инструментом search_chat_history, а не угадывай.
+
+{text}"""
+
+_SUMMARY_PROMPT = """Ты сжимаешь начало длинного разговора маркетолога с ИИ-ассистентом по Яндекс Директу, чтобы \
+ассистент помнил главное. Верни JSON {"summary": "...", "facts": [...]}.
+
+summary — до 1500 знаков, разделы с заголовком на своей строке: «Цель», «Решили и сделали», «Отклонил и почему», \
+«Указания маркетолога», «Открытые вопросы», «Цифры». Пустые разделы пропусти.
+- Указания, запреты, предпочтения и требования маркетолога — дословными цитатами в кавычках с датой: «…» (05.12).
+- Ход обсуждения, решения и сделанное — кратко своими словами.
+- Цифры — с датой и откуда они (отчёт, Метрика, слова маркетолога).
+- Память фактов проекта (ниже) ассистент и так видит — не повторяй её.
+- Дана прежняя сводка — объедини с ней: ничего важного из неё не теряй, устаревшее помечай.
+
+facts — устойчивые указания маркетолога, которые должны действовать всегда (запреты, предпочтения, тон, \
+ограничения сайта или бизнеса) и которых нет в памяти фактов: [{"key": "snake_case_латиницей", "question": "о чём", \
+"answer": "словами маркетолога"}], не больше 5. Бюджет, ставки, даты, стратегию одной кампании сюда не пиши. \
+Таких нет — пустой список."""
+
+
+def _summary_block(chat: dict) -> str:
+    if not chat.get("summary"):
+        return ""
+    at = chat.get("summary_at")
+    return _SUMMARY_BLOCK.format(at=at.strftime("%d.%m.%Y %H:%M") if at else "—", text=chat["summary"])
+
+
+def _summary_line(r: dict) -> str:
+    """Сообщение чата строкой для сводки. Чтения — короче всего: их можно перечитать."""
+    at = r["created_at"].strftime("%d.%m %H:%M") if r.get("created_at") else ""
+    content = (r.get("content") or "").strip()
+    if r["role"] == "user" and not _is_detached(r):
+        return f"[{at}] Маркетолог: {content}"
+    if r["role"] == "assistant":
+        calls = [TOOL_LABELS.get(c.get("name") or "", c.get("name") or "") for c in r.get("tool_calls") or []]
+        tail = f" → {', '.join(calls)}" if calls else ""
+        return f"[{at}] ИИ: {content}{tail}" if content or tail else ""
+    if r["role"] == "tool":
+        name = r.get("tool_name") or ""
+        label = TOOL_LABELS.get(name, name)
+        if _is_detached(r):
+            return f"[{at}] Итог предложения «{label}»: {content[:600]}"
+        limit = SUMMARY_READ_CHARS if name in READ_TOOLS else 600
+        return f"  ({label}: {content[:limit]}{'…' if len(content) > limit else ''})"
+    return ""
+
+
+def _summary_input(rows: list[dict]) -> str:
+    """Отрезанная часть разговора текстом не длиннее SUMMARY_INPUT_CHARS: сначала выпадают результаты
+    инструментов, потом укорачиваются ответы ИИ; слова маркетолога — последними."""
+    lines = [line for line in (_summary_line(r) for r in rows) if line]
+    text = "\n".join(lines)
+    if len(text) <= SUMMARY_INPUT_CHARS:
+        return text
+    lines = [line for line in lines if not line.startswith("  (")]
+    text = "\n".join(lines)
+    if len(text) <= SUMMARY_INPUT_CHARS:
+        return text
+    lines = [line if "] ИИ: " not in line or len(line) <= 400 else line[:400] + "…" for line in lines]
+    text = "\n".join(lines)
+    if len(text) <= SUMMARY_INPUT_CHARS:
+        return text
+    lines = [line if len(line) <= 1500 else line[:1500] + "…" for line in lines]
+    return "\n".join(lines)[-SUMMARY_INPUT_CHARS:]
+
+
+def _summary_cut(chat: dict, keep_share: float) -> int | None:
+    """С какого сообщения история остаётся дословной: начало реплики маркетолога, после которого история
+    занимает не больше keep_share окна. None — сжимать нечего."""
+    window = int((chat.get("context") or {}).get("window") or ai.DEFAULT_CONTEXT_WINDOW)
+    info: dict = {}
+    _history(
+        chat["id"],
+        general=chat["workspace_id"] is None,
+        workspace_id=chat["workspace_id"],
+        budget=max(int(window * keep_share), 1),
+        info=info,
+        after_id=chat.get("summary_upto"),
+    )
+    return info.get("first_id")
+
+
+def _cut_rows(chat: dict, cut: int | None) -> list[dict]:
+    if not cut:
+        return []
+    with pool.connection() as conn:
+        return conn.execute(
+            "SELECT * FROM ai_messages WHERE chat_id = %s AND id > %s AND id < %s ORDER BY id",
+            (chat["id"], int(chat.get("summary_upto") or 0), cut),
+        ).fetchall()
+
+
+def check_compressible(user_id: int, chat_id: int) -> None:
+    """«Сжать сейчас»: есть ли что сжимать, и ИИ не отвечает."""
+    with pool.connection() as conn:
+        chat = _require_chat(conn, user_id, chat_id)
+    if chat["status"] == "running":
+        raise YandexError("busy", "ИИ ещё отвечает — сожмём, когда закончит")
+    rows = _cut_rows(chat, _summary_cut(chat, SUMMARY_FORCE_KEEP_SHARE))
+    if len(rows) < SUMMARY_MIN_MESSAGES:
+        raise YandexError("args", "Сжимать пока нечего: разговор короткий, ИИ помнит его целиком")
+
+
+def schedule_compression(user_id: int, chat_id: int) -> bool:
+    """После хода: пора ли сжать начало разговора — задачей в фоне."""
+    with pool.connection() as conn:
+        chat = _require_chat(conn, user_id, chat_id)
+        raw = chat.get("context") or {}
+        if chat["status"] == "running" or not raw.get("tokens") or not raw.get("window"):
+            return False
+        pct = 100 * raw["tokens"] / raw["window"]
+        hidden = 0
+        if raw.get("from"):
+            hidden = conn.execute(
+                "SELECT COUNT(*) AS n FROM ai_messages WHERE chat_id = %s AND id > %s AND id < %s",
+                (chat_id, int(chat.get("summary_upto") or 0), int(raw["from"])),
+            ).fetchone()["n"]
+    if pct < SUMMARY_PCT and hidden < SUMMARY_MIN_CUT:
+        return False
+    from app.job_handlers import submit
+
+    submit("ai_chat_summary", user_id, {"chat_id": chat_id}, max_attempts=1)
+    return True
+
+
+class _SummaryLock:
+    """Сессионная блокировка Postgres на время сжатия чата; не взяли — сжатие уже идёт."""
+
+    def __init__(self, chat_id: int):
+        self.chat_id = chat_id
+        self.cm = None
+        self.conn = None
+
+    def __enter__(self) -> bool:
+        self.cm = pool.connection()
+        self.conn = self.cm.__enter__()
+        row = self.conn.execute("SELECT pg_try_advisory_lock(%s, %s) AS ok", (_SUMMARY_LOCK, self.chat_id)).fetchone()
+        self.ok = bool(row["ok"])
+        return self.ok
+
+    def __exit__(self, *exc) -> None:
+        try:
+            if self.ok:
+                self.conn.execute("SELECT pg_advisory_unlock(%s, %s)", (_SUMMARY_LOCK, self.chat_id))
+        finally:
+            self.cm.__exit__(*exc)
+
+
+def _summary_facts(user_id: int, ws_id: int | None, raw) -> int:
+    """Устойчивые указания из сжатой части — в память фактов проекта. → сколько запомнено."""
+    if ws_id is None or not isinstance(raw, list):
+        return 0
+    items = []
+    for f in raw[:SUMMARY_FACTS]:
+        if not isinstance(f, dict):
+            continue
+        key = re.sub(r"[^a-z0-9_]+", "_", str(f.get("key") or "").lower()).strip("_")[:60]
+        answer = str(f.get("answer") or "").strip()[:500]
+        if not key or not answer or campaign_fact(key):
+            continue
+        items.append({"key": key, "question": str(f.get("question") or "").strip()[:200], "answer": answer})
+    if not items:
+        return 0
+    try:
+        save_ai_facts(user_id, ws_id, items, scope="site")
+    except YandexError:
+        log.warning("Указания из сводки чата не запомнены", exc_info=True)
+        return 0
+    return len(items)
+
+
+def compress_chat(user_id: int, chat_id: int, *, force: bool = False) -> dict:
+    """Сжать начало разговора в сводку. force — «Сжать сейчас»: дословной остаётся меньшая часть.
+    → {compressed, messages, facts}."""
+    with _SummaryLock(chat_id) as got:
+        if not got:
+            return {"compressed": False, "reason": "busy"}
+        with pool.connection() as conn:
+            chat = _require_chat(conn, user_id, chat_id)
+        if chat["status"] == "running":
+            if force:
+                raise YandexError("busy", "ИИ ещё отвечает — сожмём, когда закончит")
+            return {"compressed": False, "reason": "running"}
+        cut = _summary_cut(chat, SUMMARY_FORCE_KEEP_SHARE if force else SUMMARY_KEEP_SHARE)
+        rows = _cut_rows(chat, cut)
+        if len(rows) < SUMMARY_MIN_MESSAGES:
+            if force:
+                raise YandexError("args", "Сжимать пока нечего: разговор короткий, ИИ помнит его целиком")
+            return {"compressed": False, "reason": "short"}
+        ws = require_workspace(user_id, chat["workspace_id"]) if chat["workspace_id"] else None
+        facts = normalize_ai_facts((ws or {}).get("ai_facts"))
+        memory = "\n".join(f"- {f.get('question') or f['key']}: {f.get('answer')}" for f in facts) or "—"
+        prompt = (
+            f"Память фактов проекта:\n{memory}\n\n"
+            f"Прежняя сводка:\n{chat.get('summary') or '—'}\n\n"
+            f"Начало разговора, которое нужно сжать:\n{_summary_input(rows)}"
+        )
+        try:
+            cfg = {**ai.load_config(user_id, "chat_summary", chat["workspace_id"]), "chat_id": chat_id}
+            ai.check_budget(cfg)
+            data = ai.complete_json(
+                cfg, [{"role": "system", "content": _SUMMARY_PROMPT}, {"role": "user", "content": prompt}]
+            )
+        except YandexError:
+            if force:
+                raise
+            log.warning("Сводка чата %s не сделана", chat_id, exc_info=True)
+            return {"compressed": False, "reason": "error"}
+        text = str(data.get("summary") or "").strip()
+        if not text:
+            if force:
+                raise YandexError("ai-bad-json", "ИИ не смог сжать разговор — попробуйте ещё раз")
+            return {"compressed": False, "reason": "empty"}
+        text = text[:SUMMARY_MAX_CHARS]
+        remembered = _summary_facts(user_id, chat["workspace_id"], data.get("facts"))
+        upto = rows[-1]["id"]
+        removed = sum(len(_summary_line(r)) for r in rows)
+        with pool.connection() as conn:
+            conn.execute(
+                "UPDATE ai_chats SET summary = %s, summary_upto = %s, summary_at = NOW(), context = %s WHERE id = %s",
+                (text, upto, Jsonb(_context_after_summary(chat.get("context"), removed, len(text), cut)), chat_id),
+            )
+    return {"compressed": True, "messages": len(rows), "facts": remembered}
+
+
+def _context_after_summary(raw, removed_chars: int, summary_chars: int, cut: int | None):
+    """Замер до следующего вызова модели: сжатая часть вычтена, сводка прибавлена — индикатор сразу видит
+    результат; следующий вызов модели перемерит точно."""
+    if not isinstance(raw, dict) or not raw.get("tokens"):
+        return raw
+    removed = math.ceil(removed_chars / ai.CHARS_PER_TOKEN)
+    added = math.ceil(summary_chars / ai.CHARS_PER_TOKEN)
+    parts = dict(raw.get("parts") or {})
+    movable = (parts.get("talk") or 0) + (parts.get("data") or 0)
+    removed = min(removed, movable)
+    if movable:
+        for k in ("talk", "data"):
+            parts[k] = max(0, round((parts.get(k) or 0) - removed * (parts.get(k) or 0) / movable))
+    parts["base"] = (parts.get("base") or 0) + added
+    return {**raw, "tokens": max(1, raw["tokens"] - removed + added), "parts": parts, "from": cut}
 
 
 def _save_context(chat_id: int, meter: dict) -> None:
@@ -15008,16 +15363,25 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
             ctx.digest = _chat_digest(ctx, chat_id)
         except Exception:  # выжимка — подсказка модели: без неё ход всё равно идёт
             log.warning("Выжимка решений для чата %s не собрана", chat_id, exc_info=True)
-        system = {"role": "system", "content": _system_prompt(ctx)}
+        system = {"role": "system", "content": _system_prompt(ctx) + _summary_block(chat)}
         tools = GENERAL_TOOLS if ctx.general else TOOLS
         window = cfg.get("context_window") or ai.DEFAULT_CONTEXT_WINDOW
+        seen: dict = {}
         budget = max(int(window * HISTORY_SHARE) - ai.estimate_tokens([system], tools), HISTORY_MIN_TOKENS)
         guard = _LoopGuard()
         nudge = False  # следующий запрос — повтор пустого ответа с просьбой дописать текст
         nudged = False  # просьба уже была в этом ходе: второй раз не просим
         held_followups: list[str] = []
         for n in range(MAX_STEPS):
-            history = _history(chat_id, general=ctx.general, workspace_id=ctx.ws_id, images=vision, budget=budget)
+            history = _history(
+                chat_id,
+                general=ctx.general,
+                workspace_id=ctx.ws_id,
+                images=vision,
+                budget=budget,
+                info=seen,
+                after_id=chat.get("summary_upto"),
+            )
             if not history or (history[-1]["role"] == "assistant" and not history[-1].get("tool_calls")):
                 break
             step(n, "ИИ думает…")
@@ -15053,9 +15417,8 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
                 window = cfg.get("context_window") or window
                 budget = max(int(window * HISTORY_SHARE) - ai.estimate_tokens([system], tools), HISTORY_MIN_TOKENS)
             used = (reply.get("usage") or {}).get("tokens_in") or request[0]
-            _save_context(
-                chat_id, context_meter(messages, tools, used, cfg.get("context_window") or 0, tail=len(tail))
-            )
+            meter = context_meter(messages, tools, used, cfg.get("context_window") or 0, tail=len(tail))
+            _save_context(chat_id, {**meter, "from": seen.get("first_id")})
             calls = [c for c in reply["tool_calls"] if c.get("name")]
             # Подсказки — только у итогового ответа: рядом с другими вызовами ход ещё не закончен.
             followups = _followups(calls)

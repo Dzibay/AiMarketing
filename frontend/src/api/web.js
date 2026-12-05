@@ -349,6 +349,8 @@ export const aiApi = {
   rate: (messageId, payload) => post(`/api/web/ai/messages/${messageId}/feedback`, payload),
   /** Повтор оборвавшегося хода ИИ: модель продолжит с места сбоя, без нового сообщения. */
   retry: (id) => post(`/api/web/ai/chats/${id}/retry`, {}),
+  /** «Сжать сейчас»: начало разговора — в сводку (задачей) → { compressed, messages, facts }. */
+  compress: (id, onProgress) => runJob(`/api/web/ai/chats/${id}/compress`, {}, onProgress),
   /** exclude — id строк, с которых сняли галочки: их в действии не будет. */
   decide: (actionId, approve, remember = false, exclude = []) =>
     post(`/api/web/ai/actions/${actionId}/decide`, { approve, remember, exclude }),
@@ -809,6 +811,7 @@ export const JOB_LABELS = {
   send_digest: 'Утренний дайджест',
   apply_negative_list: 'Применение списка минус-фраз',
   ai_chat: 'Ответ ИИ-ассистента',
+  ai_chat_summary: 'Сводка длинного чата',
   duplicate_campaign: 'Копирование кампании',
   sync_workspace_queries: 'Синк поисковых запросов проекта',
   classify_queries: 'Разметка запросов ИИ',

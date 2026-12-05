@@ -310,7 +310,14 @@ export function provideChat({ general, ws, basePath, reloadWs, panel = false, pa
     const closeTurn = () => {
       if (turn.item && turn.help && !turn.found) turn.item.supportAsk = turn.question || ' '
     }
+    // Начало разговора сжато в сводку — разделитель перед первым сообщением после неё.
+    const summary = chat.value.summary
+    let summaryShown = !summary
     for (const m of data.value.messages) {
+      if (!summaryShown && m.id > summary.upto) {
+        summaryShown = true
+        out.push({ key: 'summary', role: 'summary', content: summary.text, at: summary.at })
+      }
       if (m.role === 'user') {
         closeTurn()
         turn = { question: m.content || '', item: null, help: 0, found: false }

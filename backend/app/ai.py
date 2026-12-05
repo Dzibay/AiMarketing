@@ -70,6 +70,8 @@ TASKS = {
     "site_tools": {"label": "ИИ-генераторы на сайте", "class": "fast"},
     "board_regen": {"label": "Перегенерация строк на доске", "class": "fast"},
     "board_brief": {"label": "Бриф кампании по сайту", "class": "fast"},
+    # Сжатие начала длинного чата в сводку (ai_agent.compress_chat); списывается с пользователя, как ход.
+    "chat_summary": {"label": "Сводка длинного чата", "class": "fast"},
 }
 # Подписи задач в журнале расхода, включая проверку подключения и картинки.
 TASK_LABELS = {**{k: v["label"] for k, v in TASKS.items()}, "chat": "ИИ-чат", "test": "Проверка подключения", "images": "Картинки"}

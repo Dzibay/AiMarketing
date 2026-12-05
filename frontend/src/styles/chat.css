@@ -3562,3 +3562,79 @@ html.has-aip-dock .toast-host {
     animation: none;
   }
 }
+
+.ctxmeter__link {
+  appearance: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.ctxmeter__actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+
+/* Разделитель «Раньше — сводкой» в ленте: начало разговора сжато (ai_agent.compress_chat). */
+.chat-summary {
+  align-self: stretch;
+  margin-block: 4px;
+  font-size: 12.5px;
+}
+
+.chat-summary > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+}
+
+.chat-summary > summary::-webkit-details-marker {
+  display: none;
+}
+
+.chat-summary > summary::before,
+.chat-summary > summary::after {
+  flex: 1;
+  height: 1px;
+  background: var(--line-2);
+  content: '';
+}
+
+.chat-summary > summary svg {
+  width: 14px;
+  height: 14px;
+}
+
+.chat-summary > summary:hover {
+  color: var(--ink);
+}
+
+.chat-summary__text {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 13px;
+  white-space: pre-line;
+}
+
+.chat-summary__text p {
+  margin: 0;
+}
+
+.chat-summary__hint {
+  margin-top: 8px !important;
+  color: var(--faint);
+  font-size: 12px;
+  white-space: normal;
+}

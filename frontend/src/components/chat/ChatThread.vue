@@ -31,6 +31,20 @@
           </div>
         </div>
 
+        <details v-else-if="item.role === 'summary'" class="chat-summary">
+          <summary>
+            <Archive aria-hidden="true" />
+            Раньше — сводкой · ИИ помнит главное
+          </summary>
+          <div class="chat-summary__text">
+            <p>{{ item.content }}</p>
+            <p class="chat-summary__hint">
+              Сводка от {{ formatDateTime(item.at) }}. Сообщения выше не удалены — ИИ найдёт в них точные слова.
+              Что-то не так — поправьте сообщением.
+            </p>
+          </div>
+        </details>
+
         <p v-else-if="item.role === 'note'" class="chat-note">
           <PencilLine aria-hidden="true" />
           Правки на доске: {{ item.content }}
@@ -356,7 +370,7 @@
 </template>
 
 <script setup>
-import { BookmarkPlus, Check, Clock, CornerDownRight, LifeBuoy, Maximize2, MessageSquarePlus, PencilLine, RotateCcw, Sparkles } from '@lucide/vue'
+import { Archive, BookmarkPlus, Check, Clock, CornerDownRight, LifeBuoy, Maximize2, MessageSquarePlus, PencilLine, RotateCcw, Sparkles } from '@lucide/vue'
 import { nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { openSupport } from '../../composables/useSupport'

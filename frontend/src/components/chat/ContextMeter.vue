@@ -20,6 +20,10 @@
         <span class="ctxmeter__pct">{{ pct }}%</span>
       </div>
       <p class="ctxmeter__state">{{ stateText }}</p>
+      <p v-if="summary" class="ctxmeter__state">
+        Начало разговора сжато в сводку · {{ formatDateTime(summary.at) }} ·
+        <button type="button" class="ctxmeter__link" @click="showSummary">Посмотреть</button>
+      </p>
       <div class="ctxmeter__bar" aria-hidden="true">
         <span v-for="p in parts" :key="p.key" :class="`is-${p.key}`" :style="{ width: `${p.pct}%` }" />
       </div>
@@ -33,13 +37,30 @@
       <p v-if="pct >= 85" class="ctxmeter__note">
         Тема сменилась? Начните новый чат — так ИИ ответит точнее и не упустит начало разговора.
       </p>
+      <div v-if="expert && pct >= 40" class="ctxmeter__actions">
+        <button
+          type="button"
+          class="btn btn--ghost btn--sm"
+          :disabled="compressing || status === 'running'"
+          @click="compress"
+        >
+          <span v-if="compressing" class="spinner" aria-hidden="true" />
+          <Archive v-else aria-hidden="true" />
+          {{ compressing ? 'Сжимаю…' : 'Сжать сейчас' }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
+import { Archive } from '@lucide/vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { aiApi, errorText } from '../../api/web'
+import { useChat } from '../../composables/useChat'
 import { useExpert } from '../../composables/useExpert'
+import { pushToast } from '../../composables/useToasts'
+import { formatDateTime } from '../../utils/format'
 
 const props = defineProps({ context: { type: Object, default: null } })
 
@@ -53,8 +74,34 @@ const LABELS = {
 }
 
 const { expert } = useExpert()
+const { chat, chatId, status, loadChat } = useChat()
 const open = ref(false)
 const root = ref(null)
+const compressing = ref(false)
+const summary = computed(() => chat.value?.summary || null)
+
+async function compress() {
+  const id = chatId.value
+  compressing.value = true
+  try {
+    const res = await aiApi.compress(id)
+    const facts = res.facts ? ` Указания маркетолога (${res.facts}) — в память проекта.` : ''
+    pushToast(`Начало разговора сжато в сводку.${facts}`, 'success')
+    await loadChat(id, true)
+  } catch (err) {
+    pushToast(errorText(err), 'error')
+  } finally {
+    compressing.value = false
+  }
+}
+
+function showSummary() {
+  open.value = false
+  const el = document.querySelector('.chat-summary')
+  if (!el) return
+  el.open = true
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
 
 const pct = computed(() => props.context?.pct ?? 0)
 // В простом режиме кольцо не отвлекает, пока памяти больше половины; в экспертном видно всегда.
@@ -68,9 +115,9 @@ const parts = computed(() =>
     .filter((p) => p.pct > 0),
 )
 const stateText = computed(() => {
-  if (pct.value >= 90) return 'Память почти заполнена: самое старое в переписке ИИ скоро перестанет видеть'
-  if (pct.value >= 70) return 'Разговор длинный — ИИ пока помнит его целиком'
-  return 'ИИ помнит весь разговор'
+  if (pct.value >= 90) return 'Память почти заполнена — после ответа ИИ сожмёт начало разговора в сводку'
+  if (pct.value >= 70) return 'Разговор длинный — скоро ИИ сожмёт его начало в сводку'
+  return summary.value ? 'Свежая часть разговора — целиком' : 'ИИ помнит весь разговор'
 })
 
 function shown(v) {

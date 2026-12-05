@@ -427,6 +427,17 @@ def prompts_delete(prompt_id: int, user_id: int = Depends(require_web_user)) -> 
     return {"ok": True}
 
 
+@router.post("/ai/chats/{chat_id}/compress")
+def chat_compress(chat_id: int, user_id: int = Depends(require_web_user)) -> dict:
+    """«Сжать сейчас» (экспертный режим): начало разговора — в сводку, задачей."""
+    from app.job_handlers import submit
+    from app.jobs import PRIORITY_USER, public_job
+
+    _call(ai_agent.check_compressible, user_id, chat_id)
+    job = submit("ai_chat_summary", user_id, {"chat_id": chat_id, "force": True}, priority=PRIORITY_USER, max_attempts=1)
+    return {"job": public_job(job)}
+
+
 @router.post("/ai/chats/{chat_id}/retry")
 def chat_retry(chat_id: int, user_id: int = Depends(require_web_user)) -> dict:
     """Повтор оборвавшегося хода ИИ без нового сообщения."""

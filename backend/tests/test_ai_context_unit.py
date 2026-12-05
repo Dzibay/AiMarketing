@@ -140,3 +140,79 @@ def test_squeeze_turn_keeps_last_step_and_writes():
     assert len(out[2]["content"]) < 2000  # старое чтение укорочено
     assert out[4]["content"] == big  # запись не трогаем
     assert out[6]["content"] == big  # последний шаг полный
+
+
+# --- Сводка чата (шаг 5) ---------------------------------------------------------------------------------
+
+from datetime import datetime, timezone
+
+
+def _row(i, role, content="", **kw):
+    return {"id": i, "role": role, "content": content, "created_at": datetime(2026, 12, 5, 14, i, tzinfo=timezone.utc), **kw}
+
+
+def test_search_words_strip_endings_and_short_words():
+    assert ai_agent._search_words("Бюджета и ставки на сайт") == ["бюдже", "став", "сайт"]
+    assert ai_agent._search_words("и на") == []
+
+
+def test_summary_line_kinds():
+    assert ai_agent._summary_line(_row(1, "user", "Не трогай бренд")) == "[05.12 14:01] Маркетолог: Не трогай бренд"
+    line = ai_agent._summary_line(_row(2, "assistant", "Смотрю", tool_calls=[{"name": "list_campaigns"}]))
+    assert line == "[05.12 14:02] ИИ: Смотрю → Список кампаний"
+    read = ai_agent._summary_line(_row(3, "tool", "д" * 1000, tool_name="list_campaigns"))
+    assert len(read) < ai_agent.SUMMARY_READ_CHARS + 40
+    assert ai_agent._summary_line(_row(4, "error", "упало")) == ""
+
+
+def test_summary_input_drops_reads_first_and_keeps_marketer_words(monkeypatch):
+    monkeypatch.setattr(ai_agent, "SUMMARY_INPUT_CHARS", 2500)
+    rows = [
+        _row(1, "user", "Важное указание: без слова «дёшево»"),
+        _row(2, "assistant", "о" * 1200, tool_calls=[{"name": "list_campaigns"}]),
+        _row(3, "tool", "д" * 5000, tool_name="get_campaign"),
+        _row(4, "assistant", "к" * 1200),
+    ]
+    text = ai_agent._summary_input(rows)
+    assert "без слова «дёшево»" in text
+    assert "ддд" not in text
+    assert len(text) <= 2500
+
+
+def test_summary_block_only_when_summary():
+    assert ai_agent._summary_block({"summary": None}) == ""
+    block = ai_agent._summary_block({"summary": "Цель\nПродажи", "summary_at": datetime(2026, 12, 5, 14, 32)})
+    assert "сводка до 05.12.2026 14:32" in block and "search_chat_history" in block and "Продажи" in block
+
+
+def test_summary_facts_filters_campaign_params(monkeypatch):
+    saved = []
+    monkeypatch.setattr(ai_agent, "save_ai_facts", lambda u, w, items, scope: saved.extend(items) or ([], scope))
+    n = ai_agent._summary_facts(
+        1,
+        7,
+        [
+            {"key": "Banned Words", "question": "Запреты", "answer": "без «дёшево»"},
+            {"key": "budget", "answer": "5000"},
+            {"key": "tone", "answer": ""},
+            "мусор",
+        ],
+    )
+    assert n == 1 and saved == [{"key": "banned_words", "question": "Запреты", "answer": "без «дёшево»"}]
+    assert ai_agent._summary_facts(1, None, [{"key": "x", "answer": "y"}]) == 0
+
+
+def test_context_after_summary_moves_talk_into_base():
+    raw = {"tokens": 80_000, "window": 100_000, "parts": {"base": 30_000, "talk": 30_000, "data": 20_000}}
+    out = ai_agent._context_after_summary(raw, removed_chars=100_000, summary_chars=2_500, cut=55)
+    assert out["tokens"] == 80_000 - 40_000 + 1_000
+    assert out["parts"]["talk"] == 30_000 - 24_000 and out["parts"]["data"] == 20_000 - 16_000
+    assert out["parts"]["base"] == 31_000 and out["from"] == 55
+    assert ai_agent._context_after_summary(None, 10, 10, 1) is None
+
+
+def test_chat_history_tool_is_read_only_and_everywhere():
+    assert "search_chat_history" in ai_agent.READ_TOOLS
+    assert "search_chat_history" in ai_agent.GENERAL_TOOL_NAMES
+    assert ai_agent.TOOL_LABELS["search_chat_history"]
+    assert any(t["function"]["name"] == "search_chat_history" for t in ai_agent.GENERAL_TOOLS)
