@@ -244,3 +244,19 @@ def test_continue_job_registered():
     assert ai_agent._chat_out(
         {"id": 1, "workspace_id": 2, "title": "", "status": "idle", "parent_chat_id": 7, "summary": None}
     )["parent_chat_id"] == 7
+
+
+# --- Повторные чтения (шаг 7) ------------------------------------------------------------------------------
+
+
+def test_read_key_ignores_argument_order():
+    assert ai_agent._read_key("get_campaign", '{"a": 1, "b": 2}') == ai_agent._read_key("get_campaign", {"b": 2, "a": 1})
+    assert ai_agent._read_key("get_campaign", "{}") != ai_agent._read_key("list_campaigns", "{}")
+
+
+def test_dedupe_reads_keeps_only_the_latest_full():
+    out = [{"role": "tool", "content": f"r{i}"} for i in range(4)]
+    keys = {0: "a{}", 1: "b{}", 2: "a{}", 3: "a{}"}
+    ai_agent._dedupe_reads(out, keys)
+    assert out[0]["content"] == out[2]["content"] == ai_agent._SAME_READ
+    assert out[1]["content"] == "r1" and out[3]["content"] == "r3"

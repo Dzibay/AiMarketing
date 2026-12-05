@@ -13710,6 +13710,7 @@ def _history(
     out: list[dict] = []
     starts: list[tuple[int, int]] = []  # (позиция в out, id сообщения) — реплики маркетолога, с них можно начать
     old_reads: list[int] = []  # позиции в out — чтения прошлых ходов
+    read_keys: dict[int, str] = {}  # позиция чтения прошлого хода → инструмент и аргументы (_dedupe_reads)
     i = 0
     while i < len(rows):
         r = rows[i]
@@ -13738,6 +13739,7 @@ def _history(
                     content = _shorten_result(content)
                     if i < last_user:
                         old_reads.append(len(out))
+                        read_keys[len(out)] = _read_key(c["name"], c["arguments"])
                 out.append({"role": "tool", "tool_call_id": c["id"], "content": content})
             out += board_notes(rows[j - 1]["id"])
             i = j
@@ -13768,11 +13770,33 @@ def _history(
         out += board_notes(r["id"])
         i += 1
     out += board_notes(None)
+    _dedupe_reads(out, read_keys)
     if info is not None:
         info["first_id"] = rows[0]["id"] if rows else None
     if budget is None:
         return out
     return _fit_history(out, starts, old_reads, budget, info)
+
+
+_SAME_READ = json.dumps(
+    {"ok": True, "note": "Тот же запрос повторён позже — свежий результат ниже, этот опущен"}, ensure_ascii=False
+)
+
+
+def _read_key(name: str, arguments) -> str:
+    args = _parse_args(arguments) if isinstance(arguments, str) else (arguments or {})
+    return name + json.dumps(args, ensure_ascii=False, sort_keys=True)
+
+
+def _dedupe_reads(out: list[dict], read_keys: dict[int, str]) -> None:
+    """Одно и то же чтение (инструмент и аргументы) в прошлых ходах несколько раз — полным остаётся последнее,
+    раньше — заметка «см. ниже». Только прошлые ходы: внутри хода начало запроса не меняется, кэш цел."""
+    seen: set[str] = set()
+    for pos in sorted(read_keys, reverse=True):
+        key = read_keys[pos]
+        if key in seen:
+            out[pos] = {**out[pos], "content": _SAME_READ}
+        seen.add(key)
 
 
 def _fit_history(

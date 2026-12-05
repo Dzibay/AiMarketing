@@ -105,3 +105,18 @@ def test_search_does_not_cross_into_other_users_chats(db):
     with db.connection() as conn:
         conn.execute("UPDATE ai_chats SET parent_chat_id = %s WHERE id = %s", (other, chat))
     assert ai_agent.search_chat_messages(chat, "бюджет кампании") == []
+
+
+def test_history_dedupes_repeated_reads_of_past_turns(db):
+    s = _seed(db)
+    chat = s["chat"]
+    call = lambda cid: [{"id": cid, "name": "list_campaigns", "arguments": "{}"}]  # noqa: E731
+    with db.connection() as conn:
+        for n in range(2):
+            ai_agent._insert_message(conn, chat, "user", f"Покажи кампании {n}")
+            ai_agent._insert_message(conn, chat, "assistant", "", tool_calls=call(f"c{n}"))
+            ai_agent._insert_message(conn, chat, "tool", f'{{"items": "версия {n}"}}', tool_call_id=f"c{n}", tool_name="list_campaigns")
+            ai_agent._insert_message(conn, chat, "assistant", f"Готово {n}")
+        ai_agent._insert_message(conn, chat, "user", "А теперь?")
+    tools = [m["content"] for m in ai_agent._history(chat, workspace_id=s["ws"]) if m["role"] == "tool"]
+    assert tools[0] == ai_agent._SAME_READ and "версия 1" in tools[1]
