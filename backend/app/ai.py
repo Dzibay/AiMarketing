@@ -111,6 +111,36 @@ def context_window(model_name: str, override: int | None = None) -> int:
     return DEFAULT_CONTEXT_WINDOW
 
 
+# Окна классов для индикатора памяти: {"model": {модель: окно}, "class": {класс: окно}}. Список чатов спрашивает
+# окно у каждого чата — без кэша это запрос к базе на чат. Сохранение классов кэш сбрасывает.
+_WINDOWS_TTL = 30.0
+_windows_cache: dict = {"at": 0.0, "data": None}
+
+
+def class_windows() -> dict:
+    now = time.monotonic()
+    if _windows_cache["data"] is None or now - _windows_cache["at"] > _WINDOWS_TTL:
+        by_model: dict[str, int] = {}
+        by_class: dict[str, int] = {}
+        for cls in model_classes():
+            if not cls.get("model"):
+                continue
+            window = context_window(cls["model"], cls.get("context_window"))
+            by_model.setdefault(cls["model"], window)
+            by_class[cls["id"]] = window
+        _windows_cache.update(at=now, data={"model": by_model, "class": by_class})
+    return _windows_cache["data"]
+
+
+def current_window(model_name: str = "", class_id: str = "") -> int | None:
+    """Окно, которое админ задал сейчас: по модели замера, а у старых замеров без модели — по классу чата
+    (пусто — класс чата по умолчанию). None — модель не основная ни у одного класса (резервная): окно замера."""
+    windows = class_windows()
+    if model_name:
+        return windows["model"].get(model_name)
+    return windows["class"].get(class_id or TASKS["chat"]["class"])
+
+
 def _window_field(value, what: str) -> int | None:
     """Окно контекста из формы: пусто — по названию модели (None), иначе целое в допустимых границах."""
     if value is None or (isinstance(value, str) and not value.strip()):
@@ -317,6 +347,7 @@ def _check_url_resolves_public(url: str) -> None:
 
 
 def _save_classes(conn, classes: list[dict]) -> None:
+    _windows_cache["data"] = None
     known = {r["id"]: r for r in conn.execute("SELECT * FROM ai_model_classes").fetchall()}
     for item in classes or []:
         cid = str(item.get("id") or "")

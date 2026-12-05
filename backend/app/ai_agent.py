@@ -7323,7 +7323,7 @@ def _chat_out(row: dict) -> dict:
         "model_class": row.get("model_class") or "",
         "pinned": row.get("pinned_at") is not None,
         "archived": row.get("archived_at") is not None,
-        "context": context_out(row.get("context")),
+        "context": context_out(row.get("context"), row.get("model_class") or ""),
         "summary": (
             {"text": row["summary"], "upto": row.get("summary_upto"), "at": _iso(row.get("summary_at"))}
             if row.get("summary")
@@ -13897,11 +13897,22 @@ def context_meter(messages: list[dict], tools: list[dict] | None, tokens: int, w
     }
 
 
-def context_out(raw) -> dict | None:
+def meter_window(raw: dict, model_class: str = "") -> int:
+    """Окно для процентов замера: заданное админом сейчас, а не на момент замера — поменял окно в «Моделях ИИ»,
+    и проценты в чатах пересчитаны сразу, без нового хода."""
+    try:
+        window = ai.current_window(str(raw.get("model") or ""), model_class)
+    except Exception:  # индикатор — подсказка: без классов считаем по окну замера
+        log.warning("Окно классов для индикатора не получено", exc_info=True)
+        window = None
+    return int(window or raw.get("window") or ai.DEFAULT_CONTEXT_WINDOW)
+
+
+def context_out(raw, model_class: str = "") -> dict | None:
     """Замер для пользователя: проценты окна вместо токенов. None — замера ещё нет."""
     if not isinstance(raw, dict) or not raw.get("window") or not raw.get("tokens"):
         return None
-    window = float(raw["window"])
+    window = float(meter_window(raw, model_class))
     parts = raw.get("parts") if isinstance(raw.get("parts"), dict) else {}
     return {
         "pct": min(100, round(100 * float(raw["tokens"]) / window)),
@@ -14019,7 +14030,7 @@ def _summary_input(rows: list[dict]) -> str:
 def _summary_cut(chat: dict, keep_share: float) -> int | None:
     """С какого сообщения история остаётся дословной: начало реплики маркетолога, после которого история
     занимает не больше keep_share окна. None — сжимать нечего."""
-    window = int((chat.get("context") or {}).get("window") or ai.DEFAULT_CONTEXT_WINDOW)
+    window = meter_window(chat.get("context") or {}, chat.get("model_class") or "")
     info: dict = {}
     _history(
         chat["id"],
@@ -14060,7 +14071,7 @@ def schedule_compression(user_id: int, chat_id: int) -> bool:
         raw = chat.get("context") or {}
         if chat["status"] == "running" or not raw.get("tokens") or not raw.get("window"):
             return False
-        pct = 100 * raw["tokens"] / raw["window"]
+        pct = 100 * raw["tokens"] / meter_window(raw, chat.get("model_class") or "")
         hidden = 0
         if raw.get("from"):
             hidden = conn.execute(
@@ -15531,7 +15542,7 @@ def run_chat(user_id: int, chat_id: int, progress=None) -> dict:
                 budget = max(int(window * HISTORY_SHARE) - ai.estimate_tokens([system], tools), HISTORY_MIN_TOKENS)
             used = (reply.get("usage") or {}).get("tokens_in") or request[0]
             meter = context_meter(messages, tools, used, cfg.get("context_window") or 0, tail=len(tail))
-            _save_context(chat_id, {**meter, "from": seen.get("first_id")})
+            _save_context(chat_id, {**meter, "model": cfg.get("model_name") or "", "from": seen.get("first_id")})
             calls = [c for c in reply["tool_calls"] if c.get("name")]
             # Подсказки — только у итогового ответа: рядом с другими вызовами ход ещё не закончен.
             followups = _followups(calls)

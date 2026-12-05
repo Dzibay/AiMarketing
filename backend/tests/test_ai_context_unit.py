@@ -56,6 +56,44 @@ def test_context_meter_without_window_uses_default():
     assert meter["parts"]["talk"] == 50
 
 
+@pytest.fixture(autouse=True)
+def _no_classes(monkeypatch):
+    """Без базы: классов нет — проценты по окну замера."""
+    monkeypatch.setattr(ai, "_windows_cache", {"at": 0.0, "data": None})
+    monkeypatch.setattr(ai, "model_classes", lambda: [])
+
+
+def test_percent_follows_the_window_the_admin_sets_now(monkeypatch):
+    # Замер сделан при окне 128 тыс.; админ вписал 256 тыс. — проценты в чате пересчитаны без нового хода.
+    classes = [
+        {"id": "standard", "model": "gpt-6.1-sol", "context_window": 256_000},
+        {"id": "fast", "model": "gpt-6-luna", "context_window": None},
+    ]
+    monkeypatch.setattr(ai, "model_classes", lambda: classes)
+    raw = {"tokens": 64_000, "window": 128_000, "model": "gpt-6.1-sol", "parts": {}}
+    assert ai_agent.context_out(raw)["pct"] == 25
+    # Старый замер без модели — по классу чата; пустой класс — класс чата по умолчанию.
+    old = {"tokens": 64_000, "window": 128_000, "parts": {}}
+    assert ai_agent.context_out(old, "standard")["pct"] == 25
+    assert ai_agent.context_out(old)["pct"] == ai_agent.context_out(old, ai.TASKS["chat"]["class"])["pct"]
+    # Резервная модель, не основная ни у одного класса, — окно замера.
+    assert ai_agent.context_out({**raw, "model": "gpt-other"})["pct"] == 50
+    # Сохранение классов сбрасывает кэш окон.
+    ai.class_windows()
+    classes[0]["context_window"] = 64_000
+    assert ai_agent.context_out(raw)["pct"] == 25
+
+    class Conn:
+        def execute(self, *a, **kw):
+            raise AssertionError("не дойдёт")
+
+    try:
+        ai._save_classes(Conn(), [{"id": "x"}])
+    except Exception:
+        pass
+    assert ai_agent.context_out(raw)["pct"] == 100
+
+
 def test_context_out_gives_percent_only():
     out = ai_agent.context_out({"tokens": 64_000, "window": 100_000, "parts": {"base": 30_000, "talk": 34_000}, "at": "t"})
     assert out == {

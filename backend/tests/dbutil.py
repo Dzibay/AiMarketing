@@ -146,6 +146,9 @@ def reset_services(pool) -> None:
                 ('thinking', 3, 'Думающая', '', FALSE)
             """
         )
+    from app import ai
+
+    ai._windows_cache["data"] = None  # окна классов — заново из базы
 
 
 def setup_ai(
